@@ -1,0 +1,44 @@
+# Virtual environment and local vendor archives
+.venv/
+TensorRT-*/
+*.zip
+*.tar.gz
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model artifacts and weights
+models/*
+!models/.gitkeep
+*.pt
+*.pth
+*.onnx
+*.engine
+*.trt
+*.plan
+
+# Datasets
+data/*
+!data/.gitkeep
+
+# Experiment outputs and logs
+results/*
+!results/.gitkeep
+*.log
+onnxruntime_profile__*.json
+
+# Local documentation and phase reports
+doc/
+docs/
+
+# OS and editor artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/

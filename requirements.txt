@@ -1,0 +1,26 @@
+--extra-index-url https://download.pytorch.org/whl/cu118
+
+# Core numerical and vision foundation (NumPy 1.x ABI required by PyTorch 2.2.2 and ORT 1.16.3)
+numpy==1.26.4
+opencv-python==4.10.0.84
+
+# PyTorch baseline and ONNX export backend (CUDA 11.8, Pascal Compute Capability 6.1)
+torch==2.2.2+cu118
+torchvision==0.17.2+cu118
+ultralytics==8.2.103
+
+# ONNX structural validation and ONNX Runtime GPU backend (CUDA 11.8 / cuDNN 8.x)
+onnx==1.16.1
+onnxruntime-gpu==1.16.3
+
+# Official NVIDIA CUDA 11.8 Runtime Python bindings for native TensorRT GPU memory/streams
+cuda-python==11.8.4
+
+# Resource monitoring and automated test runner
+psutil==6.1.1
+pytest==8.3.3
+
+# NOTE: NVIDIA TensorRT 8.6.1 on Windows x64 is NOT installed from PyPI.
+# Place the official archive `TensorRT-8.6.1.6.Windows10.x86_64.cuda-11.8.zip` in the
+# repository root (or set TENSORRT_ROOT / TENSORRT_ZIP) and run `setup.bat` to extract
+# the native runtime DLLs into `.venv\tensorrt` and install the Python 3.10 wheel.
