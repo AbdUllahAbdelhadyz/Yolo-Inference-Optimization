@@ -26,7 +26,9 @@ postprocessing with zero PyTorch memory or dependency coupling.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import copy
+import ctypes
 import gc
 import json
 import logging
@@ -998,6 +1000,615 @@ class PyTorchBackend:
 
 
 # ============================================================================
+# 5B. Native ONNX Runtime GPU Backend (CUDAExecutionProvider + IOBinding)
+# ============================================================================
+
+HEAVY_COMPUTE_ONNX_OPS: frozenset[str] = frozenset(
+    {
+        "Conv",
+        "FusedConv",
+        "ConvTranspose",
+        "Gemm",
+        "MatMul",
+        "MaxPool",
+        "AveragePool",
+        "GlobalAveragePool",
+        "BatchNormalization",
+        "Resize",
+        "Softmax",
+        "Sigmoid",
+    }
+)
+
+
+def _check_cudart_status(err: Any, call_name: str) -> None:
+    """Raise RuntimeError if a `cuda.bindings.runtime` status code is non-zero."""
+    code = int(err)
+    if code != 0:
+        raise RuntimeError(f"CUDA Runtime API `{call_name}` failed with error code {code}.")
+
+
+class OnnxRuntimeBackend:
+    """Direct ONNX Runtime GPU (`CUDAExecutionProvider`) inference backend.
+
+    Key engineering guarantees:
+        - Uses `onnxruntime-gpu` directly without Ultralytics wrappers.
+        - Never imports `torch` or `torchvision`; resolves CUDA 11.8 & cuDNN 8 DLLs
+          process-locally via `src.utils.register_process_dll_directories()`.
+        - Supports two explicit execution modes:
+            * `"iobinding"` (default): Preallocates and reuses fixed-shape GPU buffers
+              (`cudaMalloc`) and page-locked pinned host staging buffers (`cudaMallocHost`)
+              via `cuda.bindings.runtime`, isolating H2D DMA transfer, CUDA-event-timed
+              GPU kernel execution (`run_with_iobinding`), and D2H DMA transfer.
+            * `"standard"`: Uses `session.run()` on host NumPy inputs to isolate ONNX
+              Runtime graph/kernel optimization without custom buffer management.
+        - Caps CUDA arena growth (`kSameAsRequested`, `1 GiB` limit) for the 4 GB Quadro P1000.
+        - Rejects silent CPU fallback of computational operators via ORT profiler inspection.
+    """
+
+    backend_name: str = "onnxruntime"
+
+    def __init__(
+        self,
+        onnx_path: Path,
+        device: str = "cuda:0",
+        input_size: tuple[int, int] = DEFAULT_INPUT_SIZE,
+        precision: str = "fp32",
+        execution_mode: str = "iobinding",
+        gpu_mem_limit_mb: int = 1024,
+    ) -> None:
+        if precision.lower() != "fp32":
+            raise ValueError(f"Phase 3 ONNX Runtime baseline requires `fp32` precision, got `{precision}`.")
+        mode_norm = execution_mode.strip().lower()
+        if mode_norm not in ("iobinding", "standard"):
+            raise ValueError(f"execution_mode must be `'iobinding'` or `'standard'`, got `{execution_mode}`.")
+
+        self.onnx_path = onnx_path.expanduser().resolve()
+        if not self.onnx_path.is_file():
+            raise FileNotFoundError(
+                f"ONNX model file `{self.onnx_path}` was not found. "
+                "Why: Model has not been exported to ONNX yet or path is invalid. "
+                "Next: Run `run_pipeline.bat --stage export` first."
+            )
+
+        req_dev = device.strip().lower()
+        if not req_dev.startswith("cuda"):
+            raise ValueError(
+                f"OnnxRuntimeBackend requires a CUDA GPU device (e.g. `cuda:0`), got `{device}`. "
+                "Why: GPU inference is mandatory and silent CPU fallback is disabled."
+            )
+        self.device_id = 0
+        if ":" in req_dev:
+            try:
+                self.device_id = int(req_dev.split(":", 1)[1])
+            except ValueError as exc:
+                raise ValueError(f"Invalid CUDA device specification `{device}`.") from exc
+
+        self.device = f"cuda:{self.device_id}"
+        self.input_size = (int(input_size[0]), int(input_size[1]))
+        self.precision = "fp32"
+        self.execution_mode = mode_norm
+        self.gpu_mem_limit_bytes = int(gpu_mem_limit_mb) * 1024 * 1024
+
+        self.session: Any = None
+        self._ort: Any = None
+        self._cudart: Any = None
+        self.input_name: str = "images"
+        self.output_name: str = "output0"
+        self.input_shape: tuple[int, int, int, int] = (1, 3, self.input_size[0], self.input_size[1])
+        self.output_shape: tuple[int, int, int] = (
+            1,
+            len(COCO_CLASSES) + 4,
+            (self.input_size[0] // 8) ** 2 + (self.input_size[0] // 16) ** 2 + (self.input_size[0] // 32) ** 2,
+        )
+        self.load_time_ms: float = 0.0
+        self.onnx_sha256: str = ""
+        self.class_names: tuple[str, ...] = COCO_CLASSES
+
+        # Reusable fixed-shape IOBinding GPU & pinned host resources
+        self._iobinding: Any = None
+        self._d_input: int | None = None
+        self._d_output: int | None = None
+        self._h_input_ptr: int | None = None
+        self._h_output_ptr: int | None = None
+        self._pinned_input: np.ndarray | None = None
+        self._pinned_output: np.ndarray | None = None
+        self._input_nbytes: int = 0
+        self._output_nbytes: int = 0
+
+    @staticmethod
+    def is_pytorch_absent() -> bool:
+        """Return True if neither `torch` nor `torchvision` is loaded in `sys.modules`."""
+        return ("torch" not in sys.modules) and ("torchvision" not in sys.modules)
+
+    def _build_cuda_provider_config(self) -> list[tuple[str, dict[str, str]]]:
+        """Return explicit CUDAExecutionProvider options tailored for the 4 GB Quadro P1000."""
+        return [
+            (
+                "CUDAExecutionProvider",
+                {
+                    "device_id": str(self.device_id),
+                    "cudnn_conv_algo_search": "HEURISTIC",
+                    "cudnn_conv_use_max_workspace": "1",
+                    "arena_extend_strategy": "kSameAsRequested",
+                    "gpu_mem_limit": str(self.gpu_mem_limit_bytes),
+                    "do_copy_in_default_stream": "1",
+                },
+            )
+        ]
+
+    def load(self) -> float:
+        """Validate ONNX model, initialize CUDAExecutionProvider session, and allocate reusable buffers."""
+        utils.register_process_dll_directories(include_cuda=True, include_tensorrt=False)
+        cuda_dirs = utils.find_cuda_dll_directories()
+        _, missing_dlls, dll_errors = utils.check_dll_loading(utils.REQUIRED_CUDA11_DLLS, cuda_dirs)
+        if missing_dlls:
+            raise RuntimeError(
+                f"Cannot initialize ONNX Runtime GPU: missing CUDA 11.8 / cuDNN 8 DLLs ({', '.join(missing_dlls)}). "
+                f"Details: {dll_errors}. Next: Run `setup.bat` to verify `.venv` CUDA runtime libraries."
+            )
+
+        from src import export_onnx
+
+        structural = export_onnx.validate_onnx_model(
+            self.onnx_path,
+            expected_input_shape=list(self.input_shape),
+            expected_output_shape=list(self.output_shape),
+            expected_opset=export_onnx.DEFAULT_ONNX_OPSET,
+        )
+        self.onnx_sha256 = utils.compute_sha256(self.onnx_path)
+
+        try:
+            from cuda.bindings import runtime as cudart
+        except ImportError:
+            from cuda import cudart
+        import onnxruntime as ort
+
+        self._cudart = cudart
+        self._ort = ort
+
+        available = ort.get_available_providers()
+        if "CUDAExecutionProvider" not in available:
+            raise RuntimeError(
+                f"`CUDAExecutionProvider` is unavailable in `onnxruntime` (found {available}). "
+                "Why: CPU-only `onnxruntime` is installed or CUDA 11.8 / cuDNN 8 DLLs failed to load. "
+                "Next: Run `setup.bat` to verify `onnxruntime-gpu==1.16.3`."
+            )
+
+        err, dev_count = cudart.cudaGetDeviceCount()
+        _check_cudart_status(err, "cudaGetDeviceCount")
+        if self.device_id < 0 or self.device_id >= int(dev_count):
+            raise RuntimeError(f"Requested CUDA device {self.device_id}, but only {dev_count} GPU(s) detected.")
+
+        (err,) = cudart.cudaSetDevice(self.device_id)
+        _check_cudart_status(err, f"cudaSetDevice({self.device_id})")
+
+        err, free_bytes, _ = cudart.cudaMemGetInfo()
+        _check_cudart_status(err, "cudaMemGetInfo")
+        if (free_bytes / (1024 * 1024)) < 256.0:
+            raise RuntimeError(
+                f"Insufficient free GPU VRAM on cuda:{self.device_id} ({free_bytes / (1024 * 1024):.1f} MiB < 256 MiB)."
+            )
+
+        t0 = time.perf_counter()
+
+        sess_options = ort.SessionOptions()
+        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_options.enable_mem_pattern = True
+        sess_options.enable_cpu_mem_arena = True
+        sess_options.log_severity_level = 3
+
+        session = ort.InferenceSession(
+            str(self.onnx_path),
+            sess_options=sess_options,
+            providers=self._build_cuda_provider_config(),
+        )
+        active_providers = session.get_providers()
+        if not active_providers or active_providers[0] != "CUDAExecutionProvider":
+            raise RuntimeError(
+                f"ONNX Runtime failed to activate `CUDAExecutionProvider` as primary provider (active: {active_providers}). "
+                "Silent CPU fallback is rejected."
+            )
+
+        self.input_name = structural["input"]["name"]
+        self.output_name = structural["output"]["name"]
+        self.session = session
+
+        if self.execution_mode == "iobinding":
+            self._allocate_reusable_io_buffers()
+
+        self.synchronize()
+        self.load_time_ms = (time.perf_counter() - t0) * 1000.0
+        return self.load_time_ms
+
+    def _allocate_reusable_io_buffers(self) -> None:
+        """Preallocate fixed-shape GPU device buffers and pinned host buffers for zero-alloc reuse."""
+        cudart = self._cudart
+        in_elems = int(np.prod(self.input_shape))
+        out_elems = int(np.prod(self.output_shape))
+        self._input_nbytes = in_elems * 4
+        self._output_nbytes = out_elems * 4
+
+        err, d_in = cudart.cudaMalloc(self._input_nbytes)
+        _check_cudart_status(err, "cudaMalloc(input)")
+        self._d_input = int(d_in)
+
+        err, d_out = cudart.cudaMalloc(self._output_nbytes)
+        _check_cudart_status(err, "cudaMalloc(output)")
+        self._d_output = int(d_out)
+
+        err, h_in = cudart.cudaMallocHost(self._input_nbytes)
+        _check_cudart_status(err, "cudaMallocHost(input)")
+        self._h_input_ptr = int(h_in)
+
+        err, h_out = cudart.cudaMallocHost(self._output_nbytes)
+        _check_cudart_status(err, "cudaMallocHost(output)")
+        self._h_output_ptr = int(h_out)
+
+        in_c_ptr = ctypes.cast(self._h_input_ptr, ctypes.POINTER(ctypes.c_float))
+        out_c_ptr = ctypes.cast(self._h_output_ptr, ctypes.POINTER(ctypes.c_float))
+        self._pinned_input = np.ctypeslib.as_array(in_c_ptr, shape=self.input_shape)
+        self._pinned_output = np.ctypeslib.as_array(out_c_ptr, shape=self.output_shape)
+
+        iob = self.session.io_binding()
+        iob.bind_input(
+            name=self.input_name,
+            device_type="cuda",
+            device_id=self.device_id,
+            element_type=np.float32,
+            shape=list(self.input_shape),
+            buffer_ptr=self._d_input,
+        )
+        iob.bind_output(
+            name=self.output_name,
+            device_type="cuda",
+            device_id=self.device_id,
+            element_type=np.float32,
+            shape=list(self.output_shape),
+            buffer_ptr=self._d_output,
+        )
+        self._iobinding = iob
+
+    def synchronize(self) -> None:
+        """Synchronize all active CUDA streams on the device (including ORT's non-blocking compute stream)."""
+        if self._cudart is not None:
+            (err,) = self._cudart.cudaDeviceSynchronize()
+            _check_cudart_status(err, "cudaDeviceSynchronize")
+
+    def _validate_host_input(self, input_nchw_fp32: np.ndarray) -> np.ndarray:
+        """Verify input tensor matches `(1, 3, H, W)` C-contiguous `float32` contract."""
+        if self.session is None:
+            raise RuntimeError("OnnxRuntimeBackend.load() must be called before inference.")
+        if input_nchw_fp32.shape != self.input_shape:
+            raise ValueError(f"Expected input shape {self.input_shape}, got {input_nchw_fp32.shape}.")
+        if input_nchw_fp32.dtype != np.float32:
+            raise ValueError(f"Expected float32 input tensor, got {input_nchw_fp32.dtype}.")
+        if not input_nchw_fp32.flags["C_CONTIGUOUS"]:
+            return np.ascontiguousarray(input_nchw_fp32, dtype=np.float32)
+        return input_nchw_fp32
+
+    def host_to_device(self, input_nchw_fp32: np.ndarray) -> int:
+        """Copy host `(1, 3, 640, 640)` input to reusable GPU buffer via pinned DMA (`iobinding` mode).
+
+        Synchronizes stream `0` before returning because ORT's `CUDAExecutionProvider` executes
+        compute kernels on a private `cudaStreamNonBlocking` stream that does not implicitly wait
+        on stream `0` transfers.
+        """
+        if self.execution_mode != "iobinding":
+            raise RuntimeError("Separate host_to_device() is only available in `iobinding` execution mode.")
+        valid = self._validate_host_input(input_nchw_fp32)
+        assert self._pinned_input is not None and self._d_input is not None and self._h_input_ptr is not None
+        np.copyto(self._pinned_input, valid)
+        (err,) = self._cudart.cudaMemcpyAsync(
+            self._d_input,
+            self._h_input_ptr,
+            self._input_nbytes,
+            self._cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+            0,
+        )
+        _check_cudart_status(err, "cudaMemcpyAsync(H2D)")
+        (err,) = self._cudart.cudaStreamSynchronize(0)
+        _check_cudart_status(err, "cudaStreamSynchronize(0)")
+        self._iobinding.synchronize_inputs()
+        return self._d_input
+
+    def forward_iobinding_timed(self) -> float:
+        """Execute bound GPU-resident ONNX graph and measure synchronized ORT compute stream latency."""
+        if self.execution_mode != "iobinding" or self._iobinding is None:
+            raise RuntimeError("forward_iobinding_timed() requires `iobinding` execution mode.")
+        t0 = time.perf_counter()
+        self.session.run_with_iobinding(self._iobinding)
+        self._iobinding.synchronize_outputs()
+        t1 = time.perf_counter()
+        return (t1 - t0) * 1000.0
+
+    def forward_raw(self) -> int:
+        """Execute bound GPU-resident ONNX graph and synchronize ORT's non-blocking compute stream."""
+        if self.execution_mode != "iobinding" or self._iobinding is None or self._d_output is None:
+            raise RuntimeError("forward_raw() requires `iobinding` execution mode.")
+        self.session.run_with_iobinding(self._iobinding)
+        self._iobinding.synchronize_outputs()
+        return self._d_output
+
+    def device_to_host(self, copy_output: bool = False) -> np.ndarray:
+        """Transfer GPU output buffer into reusable pinned host array (`iobinding` mode)."""
+        if self.execution_mode != "iobinding":
+            raise RuntimeError("Separate device_to_host() is only available in `iobinding` execution mode.")
+        assert self._d_output is not None and self._h_output_ptr is not None and self._pinned_output is not None
+        (err,) = self._cudart.cudaMemcpyAsync(
+            self._h_output_ptr,
+            self._d_output,
+            self._output_nbytes,
+            self._cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+            0,
+        )
+        _check_cudart_status(err, "cudaMemcpyAsync(D2H)")
+        (err,) = self._cudart.cudaStreamSynchronize(0)
+        _check_cudart_status(err, "cudaStreamSynchronize(0)")
+        return self._pinned_output.copy() if copy_output else self._pinned_output
+
+    def infer_raw(self, input_nchw_fp32: np.ndarray, copy_output: bool = True) -> np.ndarray:
+        """Run full ONNX Runtime inference in either `iobinding` or `standard` mode."""
+        valid = self._validate_host_input(input_nchw_fp32)
+        if self.execution_mode == "iobinding":
+            self.host_to_device(valid)
+            self.forward_raw()
+            return self.device_to_host(copy_output=copy_output)
+
+        outputs = self.session.run([self.output_name], {self.input_name: valid})
+        self.synchronize()
+        return np.ascontiguousarray(outputs[0], dtype=np.float32)
+
+    def predict_image(
+        self,
+        image_path: Path,
+        conf_threshold: float = DEFAULT_CONF_THRESHOLD,
+        iou_threshold: float = DEFAULT_IOU_THRESHOLD,
+        max_detections: int = DEFAULT_MAX_DETECTIONS,
+    ) -> tuple[np.ndarray, list[Detection], np.ndarray]:
+        """Run shared preprocess -> ONNX Runtime GPU -> shared postprocess on a single image."""
+        orig_bgr, input_tensor, metadata = preprocess_image(image_path, target_size=self.input_size)
+        raw_output = self.infer_raw(input_tensor, copy_output=True)
+        detections = postprocess_predictions(
+            raw_output,
+            metadata,
+            conf_threshold=conf_threshold,
+            iou_threshold=iou_threshold,
+            max_detections=max_detections,
+            class_names=self.class_names,
+        )
+        return orig_bgr, detections, raw_output
+
+    def profile_gpu_execution(self, sample_input: np.ndarray | None = None) -> dict[str, Any]:
+        """Profile actual node-level execution providers and reject computational CPU fallback."""
+        if self._ort is None:
+            raise RuntimeError("OnnxRuntimeBackend.load() must be called before profile_gpu_execution().")
+
+        ort = self._ort
+        test_input = (
+            self._validate_host_input(sample_input)
+            if sample_input is not None
+            else np.zeros(self.input_shape, dtype=np.float32)
+        )
+
+        prof_dir = Path(sys.prefix) / "cache"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        sess_options = ort.SessionOptions()
+        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_options.enable_profiling = True
+        sess_options.profile_file_prefix = str(prof_dir / "ort_phase3_profile")
+        sess_options.log_severity_level = 3
+
+        profile_path: Path | None = None
+        prof_session = ort.InferenceSession(
+            str(self.onnx_path),
+            sess_options=sess_options,
+            providers=self._build_cuda_provider_config(),
+        )
+        try:
+            # 1 warm-up + 1 profiled execution; inspect the final execution pass
+            _ = prof_session.run([self.output_name], {self.input_name: test_input})
+            self.synchronize()
+            profile_file_str = prof_session.end_profiling()
+            profile_path = Path(profile_file_str)
+
+            with profile_path.open("r", encoding="utf-8") as handle:
+                events = json.load(handle)
+        finally:
+            del prof_session
+            if profile_path is not None and profile_path.is_file():
+                try:
+                    profile_path.unlink()
+                except OSError:
+                    pass
+
+        # Collect unique node assignments across the graph execution
+        node_records: dict[str, dict[str, str]] = {}
+        for ev in events:
+            if not isinstance(ev, dict) or ev.get("cat") != "Node":
+                continue
+            args = ev.get("args", {})
+            provider = args.get("provider")
+            op_name = args.get("op_name", "")
+            node_name = ev.get("name", "")
+            if provider and node_name:
+                node_records[node_name] = {"op_name": op_name, "provider": provider}
+
+        cuda_op_counts: Counter[str] = Counter()
+        cpu_shape_metadata_nodes: list[dict[str, str]] = []
+        cpu_unintended_compute_nodes: list[dict[str, str]] = []
+
+        for node_name, info in sorted(node_records.items()):
+            op_name = info["op_name"]
+            provider = info["provider"]
+            if provider == "CUDAExecutionProvider":
+                cuda_op_counts[op_name] += 1
+            else:
+                entry = {"node": node_name, "op_name": op_name, "provider": provider}
+                if op_name in HEAVY_COMPUTE_ONNX_OPS:
+                    cpu_unintended_compute_nodes.append(entry)
+                else:
+                    cpu_shape_metadata_nodes.append(entry)
+
+        total_cuda_nodes = sum(cuda_op_counts.values())
+        if total_cuda_nodes == 0:
+            raise RuntimeError("ONNX Runtime profiler recorded 0 CUDAExecutionProvider nodes!")
+        if cpu_unintended_compute_nodes:
+            raise RuntimeError(
+                f"Unintended computational CPU fallback detected in ONNX Runtime: {cpu_unintended_compute_nodes}"
+            )
+
+        return {
+            "passed": True,
+            "total_unique_executed_nodes": len(node_records),
+            "cuda_executed_nodes_count": total_cuda_nodes,
+            "cuda_operator_histogram": dict(sorted(cuda_op_counts.items())),
+            "cpu_assigned_nodes_count": len(cpu_shape_metadata_nodes) + len(cpu_unintended_compute_nodes),
+            "intentional_cpu_shape_or_metadata_nodes": cpu_shape_metadata_nodes,
+            "unintended_cpu_compute_fallback_nodes": cpu_unintended_compute_nodes,
+            "pytorch_imported_in_worker": not self.is_pytorch_absent(),
+        }
+
+    def get_reusable_buffer_bytes(self) -> dict[str, int]:
+        """Return sizes in bytes of preallocated reusable device and pinned host buffers."""
+        if self.execution_mode != "iobinding":
+            return {"gpu_device_bytes": 0, "pinned_host_bytes": 0}
+        return {
+            "gpu_device_bytes": self._input_nbytes + self._output_nbytes,
+            "pinned_host_bytes": self._input_nbytes + self._output_nbytes,
+        }
+
+    def close(self) -> None:
+        """Release IOBinding, ORT session, CUDA events, device buffers, and pinned host memory."""
+        if self._iobinding is not None:
+            try:
+                self._iobinding.clear_binding_inputs()
+                self._iobinding.clear_binding_outputs()
+            except Exception:
+                pass
+            self._iobinding = None
+
+        self._pinned_input = None
+        self._pinned_output = None
+        self.session = None
+
+        if self._cudart is not None:
+            try:
+                self.synchronize()
+            except Exception:
+                pass
+            if self._d_input is not None:
+                self._cudart.cudaFree(self._d_input)
+                self._d_input = None
+            if self._d_output is not None:
+                self._cudart.cudaFree(self._d_output)
+                self._d_output = None
+            if self._h_input_ptr is not None:
+                self._cudart.cudaFreeHost(self._h_input_ptr)
+                self._h_input_ptr = None
+            if self._h_output_ptr is not None:
+                self._cudart.cudaFreeHost(self._h_output_ptr)
+                self._h_output_ptr = None
+
+        gc.collect()
+
+
+def match_detections_class_aware(
+    reference_dets: list[Detection],
+    candidate_dets: list[Detection],
+    iou_match_threshold: float = 0.50,
+) -> dict[str, Any]:
+    """Match candidate detections to reference detections greedily by IoU within each class.
+
+    Does NOT rely on list ordering, properly handling minor confidence tie-breaking shifts
+    while explicitly exposing any unmatched near-threshold detections.
+    """
+    ref_by_cls: dict[int, list[tuple[int, Detection]]] = {}
+    cand_by_cls: dict[int, list[tuple[int, Detection]]] = {}
+
+    for idx, det in enumerate(reference_dets):
+        ref_by_cls.setdefault(det.class_id, []).append((idx, det))
+    for idx, det in enumerate(candidate_dets):
+        cand_by_cls.setdefault(det.class_id, []).append((idx, det))
+
+    all_classes = sorted(set(ref_by_cls.keys()) | set(cand_by_cls.keys()))
+    matched_pairs: list[dict[str, Any]] = []
+    unmatched_ref: list[dict[str, Any]] = []
+    unmatched_cand: list[dict[str, Any]] = []
+
+    for cls_id in all_classes:
+        refs = ref_by_cls.get(cls_id, [])
+        cands = cand_by_cls.get(cls_id, [])
+        if not refs:
+            for _, c_det in cands:
+                unmatched_cand.append(asdict(c_det))
+            continue
+        if not cands:
+            for _, r_det in refs:
+                unmatched_ref.append(asdict(r_det))
+            continue
+
+        ref_boxes = np.asarray([r.bbox_xyxy for _, r in refs], dtype=np.float32)
+        cand_boxes = np.asarray([c.bbox_xyxy for _, c in cands], dtype=np.float32)
+
+        iou_matrix = np.zeros((len(refs), len(cands)), dtype=np.float32)
+        for r_i in range(len(refs)):
+            iou_matrix[r_i, :] = compute_box_iou_one_to_many(ref_boxes[r_i], cand_boxes)
+
+        used_ref: set[int] = set()
+        used_cand: set[int] = set()
+
+        # Greedy best-IoU pairing within this class
+        flat_order = np.argsort(-iou_matrix, axis=None)
+        for flat_idx in flat_order:
+            r_i = int(flat_idx // len(cands))
+            c_j = int(flat_idx % len(cands))
+            if r_i in used_ref or c_j in used_cand:
+                continue
+            iou_val = float(iou_matrix[r_i, c_j])
+            if iou_val < iou_match_threshold:
+                break
+            used_ref.add(r_i)
+            used_cand.add(c_j)
+            r_det = refs[r_i][1]
+            c_det = cands[c_j][1]
+            coord_diff = float(np.max(np.abs(ref_boxes[r_i] - cand_boxes[c_j])))
+            conf_diff = abs(float(r_det.confidence) - float(c_det.confidence))
+            matched_pairs.append(
+                {
+                    "class_id": cls_id,
+                    "class_name": r_det.class_name,
+                    "iou": round(iou_val, 6),
+                    "ref_confidence": r_det.confidence,
+                    "cand_confidence": c_det.confidence,
+                    "conf_abs_diff": round(conf_diff, 6),
+                    "max_coord_abs_diff_px": round(coord_diff, 4),
+                }
+            )
+
+        for r_i, (_, r_det) in enumerate(refs):
+            if r_i not in used_ref:
+                unmatched_ref.append(asdict(r_det))
+        for c_j, (_, c_det) in enumerate(cands):
+            if c_j not in used_cand:
+                unmatched_cand.append(asdict(c_det))
+
+    ref_cls_hist = Counter(d.class_name for d in reference_dets)
+    cand_cls_hist = Counter(d.class_name for d in candidate_dets)
+
+    return {
+        "ref_count": len(reference_dets),
+        "cand_count": len(candidate_dets),
+        "count_equal": len(reference_dets) == len(candidate_dets),
+        "class_multiset_equal": ref_cls_hist == cand_cls_hist,
+        "matched_count": len(matched_pairs),
+        "matched_pairs": matched_pairs,
+        "unmatched_reference": unmatched_ref,
+        "unmatched_candidate": unmatched_cand,
+    }
+
+
+# ============================================================================
 # 6. Consistency Validation Against Official Ultralytics Pipeline
 # ============================================================================
 
@@ -1147,10 +1758,22 @@ def validate_against_ultralytics(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Create CLI argument parser for standalone PyTorch FP32 baseline inference."""
+    """Create CLI argument parser for standalone PyTorch or ONNX Runtime FP32 GPU inference."""
     parser = argparse.ArgumentParser(
         prog="python -m src.inference",
-        description="Run YOLOv8n PyTorch FP32 GPU inference using the shared preprocessing/postprocessing contract.",
+        description="Run YOLOv8n FP32 GPU inference (PyTorch or ONNX Runtime) using the shared contract.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("pytorch", "onnx"),
+        default="pytorch",
+        help="Inference backend to execute (`pytorch` or `onnx`; default: pytorch).",
+    )
+    parser.add_argument(
+        "--onnx-mode",
+        choices=("iobinding", "standard"),
+        default="iobinding",
+        help="ONNX Runtime execution mode when `--backend onnx` is selected (default: iobinding).",
     )
     parser.add_argument(
         "--source",
@@ -1161,8 +1784,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--weights",
         type=Path,
-        default=utils.get_repo_root() / "models" / "yolov8n.pt",
-        help="Path to pretrained YOLOv8n PyTorch checkpoint (default: models/yolov8n.pt).",
+        default=None,
+        help="Path to `.pt` (for pytorch) or `.onnx` (for onnx) model artifact.",
     )
     parser.add_argument(
         "--device",
@@ -1229,9 +1852,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        if not args.weights.is_file():
-            ensure_yolov8n_weights(args.weights.parent, logger=logger)
-
         if args.source is None:
             ds_info = ensure_coco128_dataset(logger=logger)
             samples_path = Path(ds_info["samples_dir"])
@@ -1240,14 +1860,34 @@ def main(argv: list[str] | None = None) -> int:
             source_path = args.source
 
         image_paths = collect_image_paths(source_path)[: args.max_images]
-        backend = PyTorchBackend(
-            weights_path=args.weights,
-            device=args.device,
-            input_size=(args.imgsz, args.imgsz),
-            precision="fp32",
-        )
+
+        backend: PyTorchBackend | OnnxRuntimeBackend
+        if args.backend == "pytorch":
+            pt_weights = args.weights or (utils.get_repo_root() / "models" / "yolov8n.pt")
+            if not pt_weights.is_file():
+                ensure_yolov8n_weights(pt_weights.parent, logger=logger)
+            backend = PyTorchBackend(
+                weights_path=pt_weights,
+                device=args.device,
+                input_size=(args.imgsz, args.imgsz),
+                precision="fp32",
+            )
+        else:
+            onnx_weights = args.weights or (utils.get_repo_root() / "models" / "yolov8n.onnx")
+            if not onnx_weights.is_file():
+                from src import export_onnx
+
+                export_onnx.export_yolov8n_to_onnx(onnx_output_path=onnx_weights, imgsz=args.imgsz, logger=logger)
+            backend = OnnxRuntimeBackend(
+                onnx_path=onnx_weights,
+                device=args.device,
+                input_size=(args.imgsz, args.imgsz),
+                precision="fp32",
+                execution_mode=args.onnx_mode,
+            )
+
         load_ms = backend.load()
-        logger.info("Loaded PyTorch FP32 YOLOv8n on %s in %.1f ms.", backend.device, load_ms)
+        logger.info("Loaded %s FP32 YOLOv8n on %s in %.1f ms.", args.backend.upper(), backend.device, load_ms)
 
         records: list[dict[str, Any]] = []
         try:

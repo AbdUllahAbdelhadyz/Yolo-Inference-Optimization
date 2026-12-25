@@ -1,4 +1,4 @@
-"""Phase 1 automated CPU unit tests and isolated GPU runtime integration tests."""
+"""Environment checks and isolated GPU runtime integration tests."""
 
 from __future__ import annotations
 
@@ -117,7 +117,7 @@ def test_missing_dll_explicit_detection(tmp_path: Path) -> None:
 
 @pytest.mark.cpu
 def test_pinned_core_dependencies_verified() -> None:
-    """All approved Phase 1 core pip packages must match their pinned versions."""
+    """Core pip packages must match their pinned versions."""
     ok, mismatches = utils.check_core_pip_dependencies()
     assert ok, f"Dependency mismatches detected: {mismatches}"
 

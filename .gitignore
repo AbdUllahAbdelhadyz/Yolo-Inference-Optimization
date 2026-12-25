@@ -32,7 +32,8 @@ results/*
 *.log
 onnxruntime_profile__*.json
 
-# Local documentation and phase reports
+# Local instructions and engineering reports
+/AGENTS.md
 doc/
 docs/
 

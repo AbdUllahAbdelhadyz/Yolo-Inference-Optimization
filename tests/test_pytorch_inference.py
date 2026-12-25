@@ -1,4 +1,4 @@
-"""Phase 2 automated CPU unit tests and GPU integration tests for PyTorch baseline."""
+"""Shared image processing and PyTorch baseline inference tests."""
 
 from __future__ import annotations
 
@@ -243,8 +243,9 @@ def test_run_pipeline_bat_cli_validation_and_unimplemented_stages() -> None:
     assert help_proc.returncode == 0
     assert "--stage" in help_proc.stdout
 
+    unimpl_stage = next(iter(benchmark.PLANNED_FUTURE_STAGES))
     unimpl_proc = subprocess.run(
-        ["cmd.exe", "/c", str(bat_path), "--stage", "export"],
+        ["cmd.exe", "/c", str(bat_path), "--stage", unimpl_stage],
         cwd=str(utils.get_repo_root()),
         capture_output=True,
         text=True,
