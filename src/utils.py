@@ -9,14 +9,18 @@ from __future__ import annotations
 import argparse
 import ctypes
 import gc
+import hashlib
 import importlib.metadata
 import json
 import logging
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import sysconfig
+import urllib.error
+import urllib.request
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -88,6 +92,16 @@ def configure_logging(level: int = logging.INFO) -> logging.Logger:
         logger.addHandler(handler)
     logger.setLevel(level)
     return logger
+
+
+def add_file_log_handler(logger: logging.Logger, log_path: Path) -> logging.FileHandler:
+    """Attach a timestamped UTF-8 file log handler for experiment reproducibility."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+    return file_handler
 
 
 def configure_local_runtime_dirs() -> dict[str, str]:
@@ -318,13 +332,21 @@ def get_host_ram_mb() -> tuple[float, float]:
         return 0.0, 0.0
 
 
+def get_process_rss_mb() -> float:
+    """Return current Python process Resident Set Size (physical RAM) in MiB."""
+    import psutil
+
+    rss_bytes = psutil.Process(os.getpid()).memory_info().rss
+    return round(rss_bytes / (1024 * 1024), 2)
+
+
 def query_nvidia_smi() -> dict[str, Any] | None:
-    """Query GPU specifications and free/total VRAM via nvidia-smi without a CUDA context."""
+    """Query GPU specifications, VRAM, and temperature via nvidia-smi without a CUDA context."""
     try:
         proc = subprocess.run(
             [
                 "nvidia-smi",
-                "--query-gpu=index,name,driver_version,memory.total,memory.free,compute_cap",
+                "--query-gpu=index,name,driver_version,memory.total,memory.free,memory.used,compute_cap,temperature.gpu,pstate",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -336,18 +358,123 @@ def query_nvidia_smi() -> dict[str, Any] | None:
             return None
         first_line = proc.stdout.strip().splitlines()[0]
         parts = [p.strip() for p in first_line.split(",")]
-        if len(parts) < 6:
+        if len(parts) < 9:
             return None
+
+        temp_val: float | None
+        try:
+            temp_val = float(parts[7])
+        except ValueError:
+            temp_val = None
+
         return {
             "index": int(parts[0]),
             "name": parts[1],
             "driver_version": parts[2],
             "vram_total_mb": float(parts[3]),
             "vram_free_mb": float(parts[4]),
-            "compute_capability": parts[5],
+            "vram_used_mb": float(parts[5]),
+            "compute_capability": parts[6],
+            "temperature_c": temp_val,
+            "power_state": parts[8],
         }
     except (FileNotFoundError, subprocess.SubprocessError, ValueError):
         return None
+
+
+def ensure_free_disk_space(target_dir: Path, required_mb: float = 150.0) -> float:
+    """Verify free disk space before downloads or output writes.
+
+    Returns available free space in MiB, or raises RuntimeError with actionable guidance.
+    """
+    probe = target_dir if target_dir.exists() else target_dir.resolve().anchor
+    usage = shutil.disk_usage(probe)
+    free_mb = round(usage.free / (1024 * 1024), 1)
+    if free_mb < required_mb:
+        raise RuntimeError(
+            f"Insufficient disk space at `{probe}` ({free_mb:.1f} MiB available, {required_mb:.1f} MiB required). "
+            "Why: Target drive lacks sufficient free storage to safely save artifacts. "
+            "Next: Free disk space on the target drive and retry."
+        )
+    return free_mb
+
+
+def compute_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute SHA-256 hex digest of a file incrementally without buffering it whole in RAM."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download_file_atomic(
+    url: str,
+    destination: Path,
+    min_bytes: int = 1024,
+    expected_sha256: str | None = None,
+    timeout_sec: int = 120,
+    required_disk_mb: float = 150.0,
+) -> str:
+    """Download a file atomically via a `.part` temporary file and return its SHA-256 digest.
+
+    Cleans up incomplete `.part` files on network interruption or validation failure so
+    corrupt partial downloads are never mistaken for valid artifacts.
+    """
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    ensure_free_disk_space(destination.parent, required_mb=required_disk_mb)
+    part_path = destination.with_name(destination.name + ".part")
+    if part_path.exists():
+        part_path.unlink()
+
+    req = urllib.request.Request(url, headers={"User-Agent": "yolo-inference-optimization/1.0"})
+    digest = hashlib.sha256()
+    bytes_written = 0
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as response:
+            content_length_hdr = response.headers.get("Content-Length")
+            expected_bytes = int(content_length_hdr) if content_length_hdr and content_length_hdr.isdigit() else None
+            with part_path.open("wb") as out_file:
+                while True:
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out_file.write(chunk)
+                    digest.update(chunk)
+                    bytes_written += len(chunk)
+
+        if expected_bytes is not None and bytes_written != expected_bytes:
+            raise RuntimeError(
+                f"Incomplete download from `{url}`: received {bytes_written} bytes, expected {expected_bytes} bytes."
+            )
+        if bytes_written < min_bytes:
+            raise RuntimeError(
+                f"Downloaded payload from `{url}` is unexpectedly small ({bytes_written} bytes < {min_bytes} bytes)."
+            )
+
+        sha256_hex = digest.hexdigest()
+        if expected_sha256 and sha256_hex.lower() != expected_sha256.lower():
+            raise RuntimeError(
+                f"SHA-256 mismatch for `{destination.name}`: got {sha256_hex}, expected {expected_sha256}."
+            )
+
+        os.replace(part_path, destination)
+        return sha256_hex
+    except (urllib.error.URLError, OSError, RuntimeError) as exc:
+        if part_path.exists():
+            try:
+                part_path.unlink()
+            except OSError:
+                pass
+        raise RuntimeError(
+            f"Failed to download `{url}` to `{destination}`: {exc}. "
+            "Why: Network connection was interrupted, blocked, or remote server returned an invalid payload. "
+            "Next: Check internet connectivity and re-run the command (clean atomic retry will start automatically)."
+        ) from exc
 
 
 def get_memory_snapshot() -> MemorySnapshot:
