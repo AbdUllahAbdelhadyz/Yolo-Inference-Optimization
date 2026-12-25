@@ -6,7 +6,7 @@ A lightweight, reproducible object detection inference optimization pipeline eng
 
 ## 1. Project Overview & Implementation Status
 
-This project converts and benchmarks official pretrained **YOLOv8n** object detection models across three isolated GPU inference backends sharing an identical preprocessing and postprocessing contract:
+This project runs pretrained **YOLOv8n** on three GPU backends with shared preprocessing and postprocessing. The current benchmarks compare PyTorch and ONNX Runtime. The TensorRT stage checks numerical and detection agreement against PyTorch.
 
 ```text
 PyTorch (.pt, FP32)  ──►  ONNX (.onnx, Opset 12, FP32)  ──►  NVIDIA TensorRT (.engine)
@@ -17,7 +17,7 @@ PyTorch (.pt, FP32)  ──►  ONNX (.onnx, Opset 12, FP32)  ──►  NVIDIA 
 | **Phase 1** | Environment verification, compatibility lock, process-local DLL loader, `setup.bat`, synthetic GPU tests | **Completed** *(PyTorch, ONNX Runtime GPU, and TensorRT `8.6.1` all `PASS`)* |
 | **Phase 2** | Official `yolov8n.pt` & `COCO128` acquisition, PyTorch-free shared preprocess/postprocess contract, FP32 GPU baseline | **Completed** *(`37.80 FPS` E2E baseline)* |
 | **Phase 3** | Static FP32 ONNX export (Opset 12), structural & `130`-image numerical validation, direct `OnnxRuntimeBackend` (`IOBinding` & `Standard`), comparison charts | **Completed** *(`130/130` detection parity, `-24.9%` host RAM, `37/37` tests `PASS`)* |
-| **Phase 4** | Native TensorRT 8.6.1 engine builder, metadata validation & CUDA Runtime inference | Planned |
+| **Phase 4** | Native TensorRT 8.6.1 engine builder, metadata validation & CUDA Runtime inference | **Completed** (605 matched detections on 130 images) |
 | **Phase 5** | Process-isolated 3-backend benchmarking, labeled validation accuracy (`mAP50`, `mAP50-95`) & final reporting | Planned |
 | **Phase 6** | Full pipeline stage integration, final testing & portfolio preparation | Planned |
 
@@ -30,7 +30,7 @@ PyTorch (.pt, FP32)  ──►  ONNX (.onnx, Opset 12, FP32)  ──►  NVIDIA 
   - **SDK Ceiling:** Modern NVIDIA toolchains (`TensorRT 10.x+`, `CUDA 13.0+`) dropped Pascal (`sm_61`) support, and `torch==2.2.2+cu118` / `onnxruntime-gpu==1.16.3` require the NumPy 1.x C-ABI (`numpy==1.26.4`). This repository intentionally pins a verified legacy-compatible stack (`Python 3.10`, `CUDA 11.8`, `cuDNN 8.7`, `ONNX Runtime GPU 1.16.3`, `TensorRT 8.6.1`). Compatibility with newer unverified GPU generations (e.g., Ada/Blackwell), `CUDA 12/13`, `TensorRT 10+`, or `NumPy 2.x` is **not** claimed.
   - **Precision Characteristics on `GP107` (`sm_61`):**
     - **No Tensor Cores:** All compute executes on Pascal CUDA cores.
-    - **`FP32` (Baseline):** Native full-rate single-precision execution path used across Phases 2–3.
+    - **FP32** is the baseline precision for all three backends.
     - **`FP16` (ISA-Supported, Not Compute-Accelerated):** `sm_61` supports `half2` instructions for ISA compatibility (`platform_has_fast_fp16 == True`), **but** `GP107` executes FP16 at a **1:64 FP16-to-FP32 arithmetic throughput ratio**, so FP16 is not enabled by default.
     - **`INT8` (`__dp4a`):** `sm_61` supports hardware 4-way 8-bit integer dot-product instructions (`__dp4a`, 32-bit `INT32` accumulation, 4:1 instruction throughput), reserved only as an optional later experiment.
   - **VRAM & Process Isolation (~3.0 GB Usable VRAM under Windows WDDM):** All benchmarks default to `batch_size=1` and execute each backend in a separate child process so PyTorch and ONNX Runtime never share a CUDA context or host RAM footprint.
@@ -69,7 +69,7 @@ setup.bat
 
 ---
 
-## 5. Model Conversion, Inference & Pipeline Usage (Phases 2–3)
+## 5. Model Conversion, Inference & Pipeline Usage
 
 ### Shared Tensor Contract (`src/inference.py`)
 - **Input Tensor:** `(1, 3, 640, 640)` C-contiguous `float32` RGB in `[0.0, 1.0]` (`640×640` aspect-ratio-preserving letterbox, `(114, 114, 114)` pad).
@@ -94,11 +94,23 @@ run_pipeline.bat --stage onnx
 :: Run ONNX Runtime GPU stage on a custom image or folder path (supports spaces)
 run_pipeline.bat --stage onnx --source "D:\TestImages"
 
+:: Build or reuse a local TensorRT engine and validate predictions on 130 images
+run_pipeline.bat --stage tensorrt
+
+:: Validate a single image or folder with the same two isolated GPU workers
+run_pipeline.bat --stage tensorrt --source "D:\Test Images"
+
 :: Inspect all CLI options
 run_pipeline.bat --help
 ```
 
-*(Only `baseline`, `export`, and `onnx` are active through Phase 3; `--stage tensorrt` returns exit code `2` until Phase 4.)*
+### Native TensorRT workflow
+
+Select option 5 in the interactive menu or use `--stage tensorrt`. The first run obtains any missing official weights, exports a missing ONNX model and builds `models/yolov8n.engine`. The builder uses TensorRT 8.6.1 with a 512 MiB workspace limit, fixed 640 × 640 input, FP32, batch 1 and GPU 0. Its workspace limit covers tactic selection. Weights, buffers and the CUDA context also require VRAM.
+
+The stage runs PyTorch and TensorRT sequentially in separate processes. It saves `environment.json`, `predictions.json`, `numerical_validation.json`, `summary.md`, annotated samples and `run.log` in a new `results/run_<timestamp>/`. Allow about 2.7 MiB of temporary disk space per image for the raw PyTorch reference. The stage removes this temporary data after comparison.
+
+Only load engines built in your trusted local environment. The loader checks the source hashes, GPU, driver, CUDA and TensorRT versions, shapes, precision and engine hash against `models/yolov8n_engine_metadata.json` and a separate build receipt under `.venv/cache/`. Keep that environment private. If the receipt is missing or the configuration changes, verify the original model files and run `run_pipeline.bat --stage tensorrt --rebuild-engine`. A copied engine and metadata pair alone cannot authorize loading.
 
 ### Direct Module CLIs
 
@@ -108,6 +120,12 @@ run_pipeline.bat --help
 
 :: Standalone inference with PyTorch or ONNX Runtime GPU (`iobinding` or `standard`)
 .\.venv\Scripts\python.exe -m src.inference --backend onnx --onnx-mode iobinding --source "data\samples" --output-dir "results\onnx_samples"
+
+:: Build or verify the engine from the existing project export
+.\.venv\Scripts\python.exe -m src.build_tensorrt
+
+:: Run TensorRT alone on the verified engine
+.\.venv\Scripts\python.exe -m src.inference --backend tensorrt --source "data\samples"
 ```
 
 ---
@@ -138,9 +156,11 @@ Measured in isolated child processes via `run_pipeline.bat --stage onnx` (`resul
 
 ---
 
-## 7. Automated Testing (`37` Tests: `25` CPU + `12` GPU)
+### TensorRT FP32 validation
 
-Test modules are named by functionality. Future native TensorRT inference tests belong in `tests/test_tensorrt_inference.py`.
+On the Quadro P1000, the engine build took 121.06 seconds and produced a 19,993,052-byte plan. All 91,728,000 raw output elements passed `rtol=1e-3`, `atol=1e-4` against PyTorch. Across COCO128 and two public samples, classes and counts agreed on 130/130 images. All 605 boxes matched, with minimum IoU 0.999969 and maximum confidence difference 0.000003. This smoke test measures agreement. TensorRT throughput and labeled mAP remain pending.
+
+## 7. Automated Testing (43 tests, 29 CPU and 14 GPU)
 
 ```bat
 :: Run CPU unit tests (CLI, DLLs, spaced paths, letterbox, NumPy NMS, ONNX schema checks, class-aware matching)
@@ -152,26 +172,28 @@ Test modules are named by functionality. Future native TensorRT inference tests 
 
 ---
 
-## 8. Repository Structure (Current Phase 3 State)
+## 8. Repository Structure
 
 ```text
 yolo-inference-optimization/
-├── models/                         # yolov8n.pt, yolov8n.onnx & provenance metadata (git-ignored)
+├── models/                         # Local checkpoint, ONNX, engine and provenance metadata (git-ignored)
 ├── data/                           # COCO128 test subset & public visual samples (git-ignored)
 ├── src/
 │   ├── __init__.py
 │   ├── utils.py                    # Process-local DLL loader, telemetry, SHA-256 & atomic downloads
 │   ├── export_onnx.py              # Static FP32 Opset-12 ONNX exporter & structural validator
-│   ├── inference.py                # Shared preprocess/postprocess contract, PyTorchBackend & OnnxRuntimeBackend
+│   ├── build_tensorrt.py           # FP32 builder and local engine verification
+│   ├── inference.py                # Shared preprocessing, postprocessing and three GPU backends
 │   └── benchmark.py                # Process-isolated benchmark runner, 130-image validator & chart generator
 ├── tests/
 │   ├── conftest.py                 # Pytest CPU/GPU markers & .venv temp directory isolation
 │   ├── test_environment.py         # Environment & synthetic GPU runtime checks
 │   ├── test_pytorch_inference.py   # Shared contract, NMS, Ultralytics parity & baseline tests
-│   └── test_onnx_inference.py      # ONNX export, structure, IOBinding, isolation & parity tests
+│   ├── test_onnx_inference.py      # ONNX export, structure, IOBinding, isolation & parity tests
+│   └── test_tensorrt_inference.py  # Engine checks, CUDA execution, buffer reuse and parity
 ├── results/                        # Non-overwriting run_<timestamp>/ reports & charts (git-ignored)
 ├── setup.bat                       # Idempotent Windows environment setup & GPU validator
-├── run_pipeline.bat                # Pipeline launcher (`baseline`, `export`, and `onnx` stages)
+├── run_pipeline.bat                # Pipeline launcher (baseline, export, onnx and tensorrt)
 ├── requirements.txt                # Pinned Python 3.10 + CUDA 11.8 dependencies
 ├── README.md                       # Project documentation
 └── .gitignore

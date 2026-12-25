@@ -158,16 +158,16 @@ def test_relative_change_and_speedup_calculations() -> None:
 
 @pytest.mark.cpu
 def test_run_pipeline_bat_stage_routing() -> None:
-    """The launcher must accept baseline/export/onnx and block tensorrt with exit code 2."""
-    for st in ("baseline", "export", "onnx"):
+    """The launcher must accept available stages and block future stages with exit code 2."""
+    for st in ("baseline", "export", "onnx", "tensorrt"):
         assert benchmark.validate_stage_selection(st) == st
 
-    with pytest.raises(ValueError, match="Phase 4"):
-        benchmark.validate_stage_selection("tensorrt")
+    with pytest.raises(ValueError, match="Phase 5"):
+        benchmark.validate_stage_selection("benchmark")
 
     bat_path = utils.get_repo_root() / "run_pipeline.bat"
     proc = subprocess.run(
-        ["cmd.exe", "/c", str(bat_path), "--stage", "tensorrt"],
+        ["cmd.exe", "/c", str(bat_path), "--stage", "benchmark"],
         cwd=str(utils.get_repo_root()),
         capture_output=True,
         text=True,
@@ -175,7 +175,7 @@ def test_run_pipeline_bat_stage_routing() -> None:
         check=False,
     )
     assert proc.returncode == 2
-    assert "Phase 4" in (proc.stdout + proc.stderr)
+    assert "Phase 5" in (proc.stdout + proc.stderr)
 
 
 # ============================================================================

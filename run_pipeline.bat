@@ -3,13 +3,14 @@ setlocal EnableExtensions
 
 :: ============================================================================
 :: YOLO Inference Optimization - Pipeline Runner (run_pipeline.bat)
-:: Current Implemented Scope: Phases 1-3 (PyTorch Baseline & ONNX Runtime GPU)
+:: Current Implemented Scope: PyTorch, ONNX Runtime GPU and native TensorRT
 ::
 :: Usage:
 ::   run_pipeline.bat
 ::   run_pipeline.bat --stage baseline
 ::   run_pipeline.bat --stage export
 ::   run_pipeline.bat --stage onnx
+::   run_pipeline.bat --stage tensorrt
 ::   run_pipeline.bat --stage onnx --source "D:\TestImages"
 ::   run_pipeline.bat --help
 :: ============================================================================

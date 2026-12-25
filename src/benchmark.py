@@ -6,6 +6,7 @@ Supports:
     - `--stage onnx`     : Process-isolated PyTorch FP32 vs. ONNX Runtime GPU (`standard` and
                            `iobinding` modes) benchmark, 130-image raw numerical & class-aware
                            detection validation, and comparison charts (Phase 3).
+    - `--stage tensorrt` : Local FP32 engine build, native inference and PyTorch parity.
 
 Measurement Boundaries:
     - Each backend/mode runs in its own isolated child Python process so CUDA contexts,
@@ -39,9 +40,8 @@ import numpy as np
 
 from src import export_onnx, inference, utils
 
-IMPLEMENTED_STAGES: tuple[str, ...] = ("baseline", "export", "onnx")
+IMPLEMENTED_STAGES: tuple[str, ...] = ("baseline", "export", "onnx", "tensorrt")
 PLANNED_FUTURE_STAGES: dict[str, str] = {
-    "tensorrt": "Phase 4 (TensorRT 8.6.1 engine building and native inference)",
     "benchmark": "Phase 5 (Full 3-backend benchmarking, labeled mAP accuracy validation, and reporting)",
     "all": "Phase 5-6 (Complete PyTorch -> ONNX -> TensorRT end-to-end pipeline)",
 }
@@ -610,7 +610,7 @@ def _worker_dump_pytorch_reference(
     dets_json_path.write_text(json.dumps(det_map), encoding="utf-8")
 
 
-def _worker_compare_onnx_against_reference(
+def _worker_compare_against_reference(
     onnx_path: Path,
     image_paths: list[Path],
     device: str,
@@ -621,27 +621,28 @@ def _worker_compare_onnx_against_reference(
     raw_bin_path: Path,
     dets_json_path: Path,
     report_out_path: Path,
+    tensorrt_dir: Path | None = None,
+    sample_count: int = 0,
 ) -> None:
-    """Compare unrounded ONNX Runtime GPU outputs against streamed PyTorch outputs without PyTorch loaded."""
+    """Compare native backend outputs with streamed PyTorch results in a fresh process."""
+    kind = "tensorrt" if tensorrt_dir is not None else "onnx"
     if not inference.OnnxRuntimeBackend.is_pytorch_absent():
-        raise RuntimeError("Isolation violation: PyTorch imported inside ONNX numerical validation worker.")
+        raise RuntimeError(f"PyTorch imported inside {kind} numerical validation worker.")
 
     pt_records = json.loads(dets_json_path.read_text(encoding="utf-8"))
-
-    backend_iob = inference.OnnxRuntimeBackend(
-        onnx_path=onnx_path,
-        device=device,
-        input_size=(imgsz, imgsz),
-        precision="fp32",
-        execution_mode="iobinding",
-    )
-    backend_std = inference.OnnxRuntimeBackend(
-        onnx_path=onnx_path,
-        device=device,
-        input_size=(imgsz, imgsz),
-        precision="fp32",
-        execution_mode="standard",
-    )
+    if not image_paths or len(pt_records) != len(image_paths):
+        raise RuntimeError("Incomplete PyTorch references. Check source images and retry.")
+    predictions = []
+    backend_std = None
+    if tensorrt_dir is not None:
+        backend = inference.TensorRTBackend(device=device, input_size=(imgsz, imgsz))
+    else:
+        backend = inference.OnnxRuntimeBackend(
+            onnx_path=onnx_path, device=device, input_size=(imgsz, imgsz), execution_mode="iobinding"
+        )
+        backend_std = inference.OnnxRuntimeBackend(
+            onnx_path=onnx_path, device=device, input_size=(imgsz, imgsz), execution_mode="standard"
+        )
 
     num_anchors = (imgsz // 8) ** 2 + (imgsz // 16) ** 2 + (imgsz // 32) ** 2
     tensor_shape = (1, 84, num_anchors)
@@ -670,7 +671,7 @@ def _worker_compare_onnx_against_reference(
     tol_std_pass_elems = 0    # atol=1e-3, rtol=1e-2
 
     total_pt_dets = 0
-    total_ort_dets = 0
+    total_candidate_dets = 0
     total_matched_dets = 0
     exact_count_images = 0
     exact_class_images = 0
@@ -681,9 +682,10 @@ def _worker_compare_onnx_against_reference(
     discrepancy_images: list[dict[str, Any]] = []
     per_image_summary: list[dict[str, Any]] = []
 
-    backend_iob.load()
-    backend_std.load()
+    backend.load()
     try:
+        if backend_std is not None:
+            backend_std.load()
         with raw_bin_path.open("rb") as raw_handle:
             for idx, (img_p, pt_rec) in enumerate(zip(image_paths, pt_records)):
                 raw_bytes = raw_handle.read(slice_bytes)
@@ -691,15 +693,15 @@ def _worker_compare_onnx_against_reference(
                     raise RuntimeError(f"Truncated reference raw tensor stream at image index {idx}.")
                 pt_raw = np.frombuffer(raw_bytes, dtype=np.float32).reshape(tensor_shape)
 
-                _, inp_tensor, meta = inference.preprocess_image(img_p, target_size=(imgsz, imgsz))
-                ort_raw = backend_iob.infer_raw(inp_tensor, copy_output=True)
+                image, inp_tensor, meta = inference.preprocess_image(img_p, target_size=(imgsz, imgsz))
+                candidate_raw = backend.infer_raw(inp_tensor, copy_output=True)
 
                 # Spot-check standard vs iobinding bit-level parity on first 10 images
-                if idx < 10:
+                if backend_std is not None and idx < 10:
                     std_raw = backend_std.infer_raw(inp_tensor, copy_output=True)
-                    iob_vs_std_max_abs = max(iob_vs_std_max_abs, float(np.max(np.abs(ort_raw - std_raw))))
+                    iob_vs_std_max_abs = max(iob_vs_std_max_abs, float(np.max(np.abs(candidate_raw - std_raw))))
 
-                abs_diff = np.abs(ort_raw.astype(np.float64) - pt_raw.astype(np.float64))
+                abs_diff = np.abs(candidate_raw.astype(np.float64) - pt_raw.astype(np.float64))
                 img_max_abs = float(np.max(abs_diff))
                 global_max_abs = max(global_max_abs, img_max_abs)
                 sum_abs += float(np.sum(abs_diff))
@@ -726,21 +728,32 @@ def _worker_compare_onnx_against_reference(
                     active_rel = abs_diff[active_mask] / np.abs(pt_raw.astype(np.float64)[active_mask])
                     active_max_rel = max(active_max_rel, float(np.max(active_rel)))
 
-                tol_tight_pass_elems += int(np.sum(np.isclose(ort_raw, pt_raw, rtol=1e-3, atol=1e-4)))
-                tol_std_pass_elems += int(np.sum(np.isclose(ort_raw, pt_raw, rtol=1e-2, atol=1e-3)))
+                tol_tight_pass_elems += int(np.sum(np.isclose(candidate_raw, pt_raw, rtol=1e-3, atol=1e-4)))
+                tol_std_pass_elems += int(np.sum(np.isclose(candidate_raw, pt_raw, rtol=1e-2, atol=1e-3)))
 
-                ort_dets = inference.postprocess_predictions(
-                    ort_raw,
+                candidate_dets = inference.postprocess_predictions(
+                    candidate_raw,
                     meta,
                     conf_threshold=conf_threshold,
                     iou_threshold=iou_threshold,
                     max_detections=max_detections,
                 )
+                if tensorrt_dir is not None:
+                    predictions.append({
+                        "image_path": str(img_p),
+                        "num_detections": len(candidate_dets),
+                        "detections": [asdict(d) for d in candidate_dets],
+                    })
+                    if idx < sample_count:
+                        inference.save_image_bgr(
+                            inference.annotate_image(image, candidate_dets),
+                            tensorrt_dir / "inference_samples" / img_p.name,
+                        )
                 pt_dets = [inference.Detection(**d) for d in pt_rec["detections"]]
 
-                match_res = inference.match_detections_class_aware(pt_dets, ort_dets, iou_match_threshold=0.50)
+                match_res = inference.match_detections_class_aware(pt_dets, candidate_dets, iou_match_threshold=0.50)
                 total_pt_dets += match_res["ref_count"]
-                total_ort_dets += match_res["cand_count"]
+                total_candidate_dets += match_res["cand_count"]
                 total_matched_dets += match_res["matched_count"]
 
                 if match_res["count_equal"]:
@@ -758,10 +771,10 @@ def _worker_compare_onnx_against_reference(
                         {
                             "image_name": img_p.name,
                             "pytorch_count": match_res["ref_count"],
-                            "onnx_count": match_res["cand_count"],
+                            f"{kind}_count": match_res["cand_count"],
                             "matched_count": match_res["matched_count"],
                             "unmatched_pytorch": match_res["unmatched_reference"],
-                            "unmatched_onnx": match_res["unmatched_candidate"],
+                            f"unmatched_{kind}": match_res["unmatched_candidate"],
                         }
                     )
 
@@ -770,25 +783,25 @@ def _worker_compare_onnx_against_reference(
                         "image_name": img_p.name,
                         "raw_max_abs_error": round(img_max_abs, 6),
                         "pytorch_detections": match_res["ref_count"],
-                        "onnx_detections": match_res["cand_count"],
+                        f"{kind}_detections": match_res["cand_count"],
                         "matched_detections": match_res["matched_count"],
                         "count_equal": match_res["count_equal"],
                         "class_multiset_equal": match_res["class_multiset_equal"],
                     }
                 )
     finally:
-        backend_iob.close()
-        backend_std.close()
+        backend.close()
+        if backend_std is not None:
+            backend_std.close()
 
     if not inference.OnnxRuntimeBackend.is_pytorch_absent():
-        raise RuntimeError("Isolation violation: PyTorch imported during ONNX numerical validation.")
+        raise RuntimeError(f"PyTorch imported during {kind} numerical validation.")
 
     report = {
         "images_evaluated": len(image_paths),
         "tensor_shape_per_image": list(tensor_shape),
         "total_tensor_elements_compared": total_elems,
-        "onnx_worker_pytorch_absent": True,
-        "iobinding_vs_standard_max_abs_diff": round(iob_vs_std_max_abs, 8),
+        f"{kind}_worker_pytorch_absent": True,
         "raw_tensor_metrics": {
             "max_abs_error": round(global_max_abs, 6),
             "mean_abs_error": round(sum_abs / max(1, total_elems), 8),
@@ -802,7 +815,7 @@ def _worker_compare_onnx_against_reference(
                 "mean_abs_error": round(cls_sum_abs / max(1, cls_elems), 8),
             },
             "relative_error": {
-                "formula": "|y_onnx - y_pytorch| / max(|y_pytorch|, 1e-5)",
+                "formula": f"|y_{kind} - y_pytorch| / max(|y_pytorch|, 1e-5)",
                 "near_zero_epsilon": eps,
                 "max_safeguarded_rel_error": round(global_max_rel_safeguarded, 6),
                 "mean_safeguarded_rel_error": round(sum_rel_safeguarded / max(1, total_elems), 8),
@@ -819,7 +832,7 @@ def _worker_compare_onnx_against_reference(
             "conf_threshold": conf_threshold,
             "iou_threshold": iou_threshold,
             "total_pytorch_detections": total_pt_dets,
-            "total_onnx_detections": total_ort_dets,
+            f"total_{kind}_detections": total_candidate_dets,
             "total_matched_pairs": total_matched_dets,
             "exact_count_agreement_images": exact_count_images,
             "exact_count_agreement_rate": round(exact_count_images / max(1, len(image_paths)), 4),
@@ -836,6 +849,17 @@ def _worker_compare_onnx_against_reference(
         },
         "per_image_summary": per_image_summary,
     }
+    if tensorrt_dir is not None:
+        report["passed"] = (
+            tol_tight_pass_elems == total_elems
+            and exact_count_images == exact_class_images == len(image_paths)
+            and total_matched_dets == total_pt_dets
+            and min(all_matched_ious, default=1.0) >= 0.99
+            and max(all_conf_diffs, default=0.0) <= 1e-3
+        )
+        (tensorrt_dir / "predictions.json").write_text(json.dumps(predictions, indent=2), encoding="utf-8")
+    else:
+        report["iobinding_vs_standard_max_abs_diff"] = round(iob_vs_std_max_abs, 8)
     report_out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
@@ -848,6 +872,8 @@ def run_isolated_numerical_validation(
     conf_threshold: float = inference.DEFAULT_CONF_THRESHOLD,
     iou_threshold: float = inference.DEFAULT_IOU_THRESHOLD,
     max_detections: int = inference.DEFAULT_MAX_DETECTIONS,
+    tensorrt_dir: Path | None = None,
+    sample_count: int = 0,
 ) -> dict[str, Any]:
     """Run two sequential isolated subprocesses to compare raw tensors & detections across backends."""
     cache_dir = Path(sys.prefix) / "cache"
@@ -858,12 +884,15 @@ def run_isolated_numerical_validation(
     dets_json_file = cache_dir / f"numval_pt_dets_{pid}.json"
     report_file = cache_dir / f"numval_report_{pid}.json"
 
-    utils.ensure_free_disk_space(cache_dir, required_mb=450.0)
+    raw_bytes = len(image_paths) * 84 * 21 * (imgsz // 32) ** 2 * 4
+    utils.ensure_free_disk_space(cache_dir, required_mb=100 + raw_bytes / 1024**2)
     manifest_file.write_text(json.dumps([str(p) for p in image_paths]), encoding="utf-8")
 
     common_cfg = {
         "pt_weights": str(pt_weights),
         "onnx_weights": str(onnx_weights),
+        "tensorrt_dir": str(tensorrt_dir.resolve()) if tensorrt_dir is not None else None,
+        "sample_count": sample_count,
         "manifest_file": str(manifest_file),
         "device": device,
         "imgsz": imgsz,
@@ -890,8 +919,8 @@ def run_isolated_numerical_validation(
         if proc_pt.returncode != 0:
             raise RuntimeError(f"PyTorch numerical reference worker failed: {proc_pt.stderr or proc_pt.stdout}")
 
-        # Subprocess 2: Pure ONNX Runtime comparison (zero PyTorch import)
-        proc_ort = subprocess.run(
+        # Subprocess 2: native runtime comparison without importing PyTorch
+        proc_compare = subprocess.run(
             [sys.executable, "-m", "src.benchmark", "--internal-numval-compare", str(cfg_file)],
             cwd=str(utils.get_repo_root()),
             capture_output=True,
@@ -899,8 +928,8 @@ def run_isolated_numerical_validation(
             timeout=600,
             check=False,
         )
-        if proc_ort.returncode != 0 or not report_file.is_file():
-            raise RuntimeError(f"ONNX numerical comparison worker failed: {proc_ort.stderr or proc_ort.stdout}")
+        if proc_compare.returncode != 0 or not report_file.is_file():
+            raise RuntimeError(f"Numerical comparison worker failed: {proc_compare.stderr or proc_compare.stdout}")
 
         return json.loads(report_file.read_text(encoding="utf-8"))
     finally:
@@ -1668,15 +1697,97 @@ def run_pytorch_baseline_stage(
 # ============================================================================
 
 
+def run_tensorrt_stage(
+    args: argparse.Namespace, source: Path | None, logger: logging.Logger,
+) -> Path:
+    """Build in isolation and validate native FP32 predictions against PyTorch."""
+    from src import build_tensorrt as builder
+
+    if args.weights or args.onnx_model or args.force_export:
+        raise ValueError("TensorRT uses the official local artifacts. Omit model overrides and --force-export.")
+    if args.batch_size != 1 or args.imgsz != 640 or args.device != "cuda:0" or args.precision != "fp32":
+        raise ValueError("Use --device cuda:0 --imgsz 640 --precision fp32 --batch-size 1 for TensorRT.")
+    if not (0 < args.conf <= 1 and 0 <= args.iou <= 1 and args.max_det > 0 and args.sample_count >= 0):
+        raise ValueError("Check --conf, --iou, --max-det and --sample-count. Use defaults to retry.")
+    if source is not None:
+        images = inference.collect_image_paths(source)
+    else:
+        dataset = inference.ensure_coco128_dataset(logger=logger)
+        images = sorted(Path(dataset["samples_dir"]).glob("*.jpg"))
+        images.extend(inference.collect_image_paths(Path(dataset["images_dir"])))
+
+    run_dir = create_unique_run_dir(args.results_dir)
+    handler = utils.add_file_log_handler(logger, run_dir / "run.log")
+    try:
+        logger.info("TensorRT FP32 validation output %s", run_dir)
+        pt = builder.ONNX.with_suffix(".pt")
+        if not pt.is_file():
+            logger.info("Downloading the official YOLOv8n checkpoint")
+            utils.download_file_atomic(inference.OFFICIAL_YOLOV8N_URL, pt, expected_sha256=builder.CHECKPOINT_SHA256)
+        if utils.compute_sha256(pt) != builder.CHECKPOINT_SHA256:
+            raise ValueError("Unexpected checkpoint hash. Restore official yolov8n.pt before continuing.")
+        if not builder.ONNX.is_file():
+            logger.info("Exporting the missing static ONNX model")
+            subprocess.run([sys.executable, "-m", "src.export_onnx"], check=True)
+
+        logger.info("Checking the local TensorRT engine. A new build may take several minutes.")
+        cmd = [sys.executable, "-m", "src.build_tensorrt"]
+        if args.rebuild_engine:
+            cmd.append("--rebuild-engine")
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        diagnostics = (proc.stdout + proc.stderr).strip()
+        if proc.returncode:
+            raise RuntimeError(f"TensorRT builder failed. {diagnostics}")
+        logger.info("%s", diagnostics.removeprefix("[INFO] "))
+        engine = json.loads(builder.METADATA.read_text(encoding="utf-8"))
+        environment = {
+            "engine": engine, "packages": utils.get_installed_package_versions(),
+            "python": platform.python_version(), "platform": platform.platform(),
+            "max_detections": args.max_det, "confidence": args.conf, "iou": args.iou,
+        }
+        (run_dir / "environment.json").write_text(json.dumps(environment, indent=2), encoding="utf-8")
+        logger.info("Comparing isolated PyTorch and TensorRT predictions on %d images", len(images))
+        report = run_isolated_numerical_validation(
+            pt, builder.ONNX, images, conf_threshold=args.conf, iou_threshold=args.iou,
+            max_detections=args.max_det, tensorrt_dir=run_dir, sample_count=args.sample_count,
+        )
+        raw = report["raw_tensor_metrics"]
+        det = report["detection_consistency"]
+        passed = report["passed"]
+        (run_dir / "numerical_validation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        summary = (
+            f"# TensorRT FP32 validation on {len(images)} images\n\n"
+            f"**{'PASS' if passed else 'FAIL'}** against PyTorch at 640 x 640, batch 1.\n\n"
+            f"- Maximum raw absolute error was {raw['max_abs_error']}.\n"
+            f"- Matched {det['total_matched_pairs']} of {det['total_pytorch_detections']} "
+            f"PyTorch detections with {det['total_tensorrt_detections']} TensorRT detections.\n"
+            f"- Minimum matched IoU was {det['matched_box_iou_min']}.\n"
+            f"- Maximum confidence difference was {det['matched_conf_abs_diff_max']}.\n\n"
+            "This comparison measures detection agreement. Labeled accuracy remains unevaluated.\n"
+        )
+        (run_dir / "summary.md").write_text(summary, encoding="utf-8")
+        if not passed:
+            raise RuntimeError(f"TensorRT parity check failed. Inspect {run_dir / 'numerical_validation.json'}.")
+        logger.info("TensorRT validation PASS. Saved predictions and reports to %s", run_dir)
+        return run_dir
+    except Exception as exc:
+        logger.error("TensorRT stage failed. %s", exc)
+        raise
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+
 def _prompt_interactive_options() -> tuple[str, Path | None] | None:
     """Display interactive stage selector when `run_pipeline.bat` is run without arguments."""
     print("============================================================================")
-    print(" YOLO Inference Optimization Pipeline (Implemented: Phases 1 - 3)")
+    print(" YOLO Inference Optimization Pipeline (Implemented: Phases 1 - 4)")
     print("============================================================================")
     print("  [1] Run Phase 3 ONNX Runtime GPU inference, validation & comparison (Default)")
     print("  [2] Run Phase 3 ONNX Runtime GPU on a custom image or folder path")
     print("  [3] Export YOLOv8n PyTorch (.pt) -> ONNX (.onnx, Opset 12) only")
     print("  [4] Run Phase 2 PyTorch FP32 baseline only")
+    print("  [5] Build or reuse TensorRT FP32 engine and validate detections")
     print("  [Q] Quit")
     choice = input("Select option [1]: ").strip().lower()
 
@@ -1691,9 +1802,11 @@ def _prompt_interactive_options() -> tuple[str, Path | None] | None:
         return "export", None
     if choice == "4":
         return "baseline", None
+    if choice == "5":
+        return "tensorrt", None
     if choice in ("q", "quit", "exit"):
         return None
-    raise ValueError(f"Unrecognized menu selection `{choice}`. Choose 1, 2, 3, 4, or Q.")
+    raise ValueError(f"Unrecognized menu selection `{choice}`. Choose 1 to 5 or Q.")
 
 
 def validate_stage_selection(stage: str) -> str:
@@ -1709,7 +1822,7 @@ def validate_stage_selection(stage: str) -> str:
         )
     raise ValueError(
         f"Unknown pipeline stage `{stage}`. "
-        f"Why: Supported stages in Phase 3 are: {', '.join(IMPLEMENTED_STAGES)}."
+        f"Supported stages are {', '.join(IMPLEMENTED_STAGES)}."
     )
 
 
@@ -1717,13 +1830,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Build minimal, validated CLI parser for `run_pipeline.bat` and `src.benchmark`."""
     parser = argparse.ArgumentParser(
         prog="run_pipeline.bat",
-        description="YOLO Inference Optimization Pipeline (Phases 1-3: PyTorch Baseline & ONNX Runtime GPU).",
+        description="YOLOv8n on PyTorch, ONNX Runtime GPU and native TensorRT.",
     )
     parser.add_argument(
         "--stage",
         type=str,
         default=None,
-        help="Pipeline stage to execute: `baseline`, `export`, or `onnx`.",
+        help="Pipeline stage to execute: baseline, export, onnx or tensorrt.",
     )
     parser.add_argument(
         "--source",
@@ -1755,6 +1868,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repeats", type=int, default=2, help="Measured benchmark repeats in `--stage onnx` (default: 2).")
     parser.add_argument("--sample-count", type=int, default=8, help="Annotated visual samples to save (default: 8).")
     parser.add_argument("--force-export", action="store_true", help="Force ONNX re-export even if valid artifact exists.")
+    parser.add_argument("--rebuild-engine", action="store_true", help="Rebuild the local TensorRT engine.")
     parser.add_argument("--results-dir", type=Path, default=None, help="Root output folder (default: results/).")
     parser.add_argument("--non-interactive", action="store_true", help="Disable interactive menu when no args provided.")
 
@@ -1812,7 +1926,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.internal_numval_compare is not None:
         cfg = json.loads(args.internal_numval_compare.read_text(encoding="utf-8"))
         imgs = [Path(p) for p in json.loads(Path(cfg["manifest_file"]).read_text(encoding="utf-8"))]
-        _worker_compare_onnx_against_reference(
+        _worker_compare_against_reference(
             onnx_path=Path(cfg["onnx_weights"]),
             image_paths=imgs,
             device=cfg["device"],
@@ -1823,6 +1937,8 @@ def main(argv: list[str] | None = None) -> int:
             raw_bin_path=Path(cfg["raw_bin_file"]),
             dets_json_path=Path(cfg["dets_json_file"]),
             report_out_path=Path(cfg["report_file"]),
+            tensorrt_dir=Path(cfg["tensorrt_dir"]) if cfg["tensorrt_dir"] else None,
+            sample_count=int(cfg["sample_count"]),
         )
         return 0
 
@@ -1839,6 +1955,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             selected_stage = validate_stage_selection(args.stage or "onnx")
 
+        if selected_stage == "tensorrt":
+            run_tensorrt_stage(args, selected_source, logger)
+            return 0
+        if args.rebuild_engine:
+            raise ValueError("--rebuild-engine requires --stage tensorrt.")
         if selected_stage == "export":
             rec = export_onnx.export_yolov8n_to_onnx(
                 weights_path=args.weights,

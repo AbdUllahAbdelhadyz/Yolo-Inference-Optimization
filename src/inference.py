@@ -18,7 +18,7 @@ Shared Tensor Contract (PyTorch, ONNX Runtime, and TensorRT):
         * class_id   : int in [0, 79]
         * class_name : str from official 80-class COCO mapping
 
-IMPORTANT: Top-level imports intentionally exclude `torch` and `ultralytics` so future
+IMPORTANT: Top-level imports intentionally exclude `torch` and `ultralytics` so
 ONNX Runtime and TensorRT worker processes can import and run shared preprocessing and
 postprocessing with zero PyTorch memory or dependency coupling.
 """
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 import copy
 import ctypes
 import gc
@@ -1752,22 +1753,142 @@ def validate_against_ultralytics(
     }
 
 
+class TensorRTBackend:
+    """Native FP32 YOLOv8n execution on GPU 0 with one stream and reusable buffers."""
+
+    input_shape = (1, 3, 640, 640)
+    output_shape = (1, 84, 8400)
+    class_names = COCO_CLASSES
+
+    def __init__(self, device: str = "cuda:0", input_size: tuple[int, int] = DEFAULT_INPUT_SIZE,
+                 precision: str = "fp32") -> None:
+        if device != "cuda:0" or input_size != (640, 640) or precision != "fp32":
+            raise ValueError("TensorRT requires cuda:0, 640x640 and fp32. Use the default settings.")
+        self.device = device
+        self.input_size = input_size
+        self._resources = ExitStack()
+        self.context = self.engine = self.runtime = self._logger = None
+        self._stream = self._cuda = None
+        self._device: dict[str, int] = {}
+        self._host: dict[str, np.ndarray] = {}
+        self.metadata: dict[str, Any] = {}
+
+    def load(self) -> float:
+        """Check local provenance and the engine I/O contract before binding memory."""
+        from src import build_tensorrt as builder
+
+        if self.context is not None:
+            raise RuntimeError("TensorRT backend already loaded. Call close() before reloading.")
+        start = time.perf_counter()
+        trt, cuda, env = builder.runtime_environment()
+        plan, self.metadata = builder.verified_engine(builder.engine_spec(env))
+        self._cuda = cuda
+        try:
+            self._logger = trt.Logger(trt.Logger.WARNING)
+            self.runtime = trt.Runtime(self._logger)
+            self.engine = self.runtime.deserialize_cuda_engine(plan)
+            if self.engine is None or self.engine.num_io_tensors != 2:
+                raise RuntimeError(f"Invalid YOLOv8n TensorRT engine. {builder.REBUILD}")
+            io = (
+                ("images", self.input_shape, trt.TensorIOMode.INPUT),
+                ("output0", self.output_shape, trt.TensorIOMode.OUTPUT),
+            )
+            for name, shape, mode in io:
+                if (self.engine.get_tensor_mode(name) != mode
+                        or tuple(self.engine.get_tensor_shape(name)) != shape
+                        or self.engine.get_tensor_dtype(name) != trt.float32
+                        or self.engine.get_tensor_format(name) != trt.TensorFormat.LINEAR):
+                    raise RuntimeError(f"Unexpected TensorRT tensor {name}. {builder.REBUILD}")
+
+            self.context = self.engine.create_execution_context()
+            if self.context is None:
+                raise RuntimeError("TensorRT context allocation failed. Free VRAM and retry.")
+            call = builder.cuda_call
+            self._stream = call(cuda.cudaStreamCreate)
+            self._resources.callback(call, cuda.cudaStreamDestroy, self._stream)
+            for name, shape, _ in io:
+                size = int(np.prod(shape)) * np.dtype(np.float32).itemsize
+                device_ptr = call(cuda.cudaMalloc, size)
+                self._resources.callback(call, cuda.cudaFree, device_ptr)
+                host_ptr = call(cuda.cudaMallocHost, size)
+                self._resources.callback(call, cuda.cudaFreeHost, host_ptr)
+                ptr = ctypes.cast(int(host_ptr), ctypes.POINTER(ctypes.c_float))
+                self._host[name] = np.ctypeslib.as_array(ptr, shape=shape)
+                self._device[name] = int(device_ptr)
+                if not self.context.set_tensor_address(name, int(device_ptr)):
+                    raise RuntimeError(f"Failed to bind {name}. {builder.REBUILD}")
+            return (time.perf_counter() - start) * 1000
+        except BaseException:
+            self.close()
+            raise
+
+    def infer_raw(self, input_tensor: np.ndarray, copy_output: bool = True) -> np.ndarray:
+        """Execute on one stream. A borrowed output expires on the next call or close()."""
+        from src.build_tensorrt import cuda_call
+
+        if self.context is None:
+            raise RuntimeError("Call TensorRTBackend.load() before inference.")
+        if (input_tensor.shape != self.input_shape or input_tensor.dtype != np.float32
+                or not input_tensor.flags.c_contiguous or not np.isfinite(input_tensor).all()):
+            raise ValueError("Use contiguous finite FP32 input shaped (1, 3, 640, 640).")
+        cuda = self._cuda
+        src, dst = self._host["images"], self._host["output0"]
+        np.copyto(src, input_tensor)
+        cuda_call(cuda.cudaMemcpyAsync, self._device["images"], src.ctypes.data,
+                  src.nbytes, cuda.cudaMemcpyKind.cudaMemcpyHostToDevice, self._stream)
+        if not self.context.execute_async_v3(int(self._stream)):
+            raise RuntimeError("TensorRT execution failed. Check GPU memory and rebuild the engine.")
+        cuda_call(cuda.cudaMemcpyAsync, dst.ctypes.data, self._device["output0"],
+                  dst.nbytes, cuda.cudaMemcpyKind.cudaMemcpyDeviceToHost, self._stream)
+        cuda_call(cuda.cudaStreamSynchronize, self._stream)
+        validate_raw_output(dst)
+        return dst.copy() if copy_output else dst
+
+    def predict_image(
+        self, image_path: Path, conf_threshold: float = DEFAULT_CONF_THRESHOLD,
+        iou_threshold: float = DEFAULT_IOU_THRESHOLD, max_detections: int = DEFAULT_MAX_DETECTIONS,
+    ) -> tuple[np.ndarray, list[Detection], np.ndarray]:
+        """Run the shared letterbox, detection and coordinate restoration pipeline."""
+        image, tensor, meta = preprocess_image(image_path, target_size=self.input_size)
+        raw = self.infer_raw(tensor)
+        dets = postprocess_predictions(raw, meta, conf_threshold=conf_threshold,
+                                       iou_threshold=iou_threshold, max_detections=max_detections)
+        return image, dets, raw
+
+    def close(self) -> None:
+        """Drain pending work before releasing context, buffers, stream and runtime."""
+        try:
+            if self._stream is not None:
+                from src.build_tensorrt import cuda_call
+
+                cuda_call(self._cuda.cudaStreamSynchronize, self._stream)
+        finally:
+            self.context = None
+            self._host.clear()
+            self._device.clear()
+            self._stream = None
+            self.engine = None
+            self.runtime = None
+            self._logger = None
+            self._resources.close()
+
+
 # ============================================================================
 # 7. Standalone Inference CLI (`python -m src.inference`)
 # ============================================================================
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Create CLI argument parser for standalone PyTorch or ONNX Runtime FP32 GPU inference."""
+    """Create the standalone FP32 GPU inference parser."""
     parser = argparse.ArgumentParser(
         prog="python -m src.inference",
-        description="Run YOLOv8n FP32 GPU inference (PyTorch or ONNX Runtime) using the shared contract.",
+        description="Run YOLOv8n FP32 GPU inference using the shared contract.",
     )
     parser.add_argument(
         "--backend",
-        choices=("pytorch", "onnx"),
+        choices=("pytorch", "onnx", "tensorrt"),
         default="pytorch",
-        help="Inference backend to execute (`pytorch` or `onnx`; default: pytorch).",
+        help="Inference backend (default: pytorch). TensorRT uses the verified local engine.",
     )
     parser.add_argument(
         "--onnx-mode",
@@ -1833,7 +1954,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for standalone PyTorch FP32 inference."""
+    """CLI entry point for standalone FP32 inference."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     logger = utils.configure_logging()
@@ -1851,6 +1972,10 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("--max-det and --max-images must be >= 1.")
         return 2
 
+    if args.backend == "tensorrt" and (args.weights is not None or args.device != "cuda:0" or args.imgsz != 640):
+        logger.error("TensorRT requires the local verified engine. Omit --weights and use cuda:0 and --imgsz 640.")
+        return 2
+
     try:
         if args.source is None:
             ds_info = ensure_coco128_dataset(logger=logger)
@@ -1861,8 +1986,10 @@ def main(argv: list[str] | None = None) -> int:
 
         image_paths = collect_image_paths(source_path)[: args.max_images]
 
-        backend: PyTorchBackend | OnnxRuntimeBackend
-        if args.backend == "pytorch":
+        backend: PyTorchBackend | OnnxRuntimeBackend | TensorRTBackend
+        if args.backend == "tensorrt":
+            backend = TensorRTBackend(device=args.device, input_size=(args.imgsz, args.imgsz))
+        elif args.backend == "pytorch":
             pt_weights = args.weights or (utils.get_repo_root() / "models" / "yolov8n.pt")
             if not pt_weights.is_file():
                 ensure_yolov8n_weights(pt_weights.parent, logger=logger)
