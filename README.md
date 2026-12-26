@@ -6,7 +6,7 @@ A lightweight, reproducible object detection inference optimization pipeline eng
 
 ## 1. Project Overview & Implementation Status
 
-This project runs pretrained **YOLOv8n** on three GPU backends with shared preprocessing and postprocessing. The current benchmarks compare PyTorch and ONNX Runtime. The TensorRT stage checks numerical and detection agreement against PyTorch.
+This project runs pretrained **YOLOv8n** on a 4 GB Pascal GPU. It compares four FP32 configurations with shared preprocessing and postprocessing, profiles TensorRT separately and evaluates bounding boxes on the official COCO 2017 validation set.
 
 ```text
 PyTorch (.pt, FP32)  ──►  ONNX (.onnx, Opset 12, FP32)  ──►  NVIDIA TensorRT (.engine)
@@ -15,26 +15,19 @@ PyTorch (.pt, FP32)  ──►  ONNX (.onnx, Opset 12, FP32)  ──►  NVIDIA 
 | Phase | Scope | Status |
 | :---: | :--- | :---: |
 | **Phase 1** | Environment verification, compatibility lock, process-local DLL loader, `setup.bat`, synthetic GPU tests | **Completed** *(PyTorch, ONNX Runtime GPU, and TensorRT `8.6.1` all `PASS`)* |
-| **Phase 2** | Official `yolov8n.pt` & `COCO128` acquisition, PyTorch-free shared preprocess/postprocess contract, FP32 GPU baseline | **Completed** *(`37.80 FPS` E2E baseline)* |
-| **Phase 3** | Static FP32 ONNX export (Opset 12), structural & `130`-image numerical validation, direct `OnnxRuntimeBackend` (`IOBinding` & `Standard`), comparison charts | **Completed** *(`130/130` detection parity, `-24.9%` host RAM, `37/37` tests `PASS`)* |
-| **Phase 4** | Native TensorRT 8.6.1 engine builder, metadata validation & CUDA Runtime inference | **Completed** (605 matched detections on 130 images) |
-| **Phase 5** | Process-isolated 3-backend benchmarking, labeled validation accuracy (`mAP50`, `mAP50-95`) & final reporting | Planned |
-| **Phase 6** | Full pipeline stage integration, final testing & portfolio preparation | Planned |
+| **Phase 2** | Official YOLOv8n and COCO128 acquisition, shared preprocessing and postprocessing, PyTorch FP32 baseline | **Completed** |
+| **Phase 3** | Static opset 12 export, structural validation and direct ONNX Runtime inference with Standard and IOBinding modes | **Completed** |
+| **Phase 4** | Native TensorRT engine builder, metadata validation and CUDA Runtime inference | **Completed** |
+| **Phase 5** | Four-way benchmark, TensorRT profiling, full COCO val2017 accuracy evaluation and reporting | **Completed** |
+| **Phase 6** | Final code review and portfolio preparation | Planned |
 
 ---
 
-## 2. Target Hardware & Legacy Pascal (`sm_61`) Compatibility Boundaries
+## 2. Target hardware and compatibility
 
-- **Verified Hardware:** NVIDIA Quadro P1000 (`GP107`, Pascal microarchitecture, `4096 MiB` GDDR5, Compute Capability `6.1` / `sm_61`) on Windows 11 Pro 64-bit (NVIDIA Driver `582.42`).
-- **Legacy Toolchain & Compatibility Scope:**
-  - **SDK Ceiling:** Modern NVIDIA toolchains (`TensorRT 10.x+`, `CUDA 13.0+`) dropped Pascal (`sm_61`) support, and `torch==2.2.2+cu118` / `onnxruntime-gpu==1.16.3` require the NumPy 1.x C-ABI (`numpy==1.26.4`). This repository intentionally pins a verified legacy-compatible stack (`Python 3.10`, `CUDA 11.8`, `cuDNN 8.7`, `ONNX Runtime GPU 1.16.3`, `TensorRT 8.6.1`). Compatibility with newer unverified GPU generations (e.g., Ada/Blackwell), `CUDA 12/13`, `TensorRT 10+`, or `NumPy 2.x` is **not** claimed.
-  - **Precision Characteristics on `GP107` (`sm_61`):**
-    - **No Tensor Cores:** All compute executes on Pascal CUDA cores.
-    - **FP32** is the baseline precision for all three backends.
-    - **`FP16` (ISA-Supported, Not Compute-Accelerated):** `sm_61` supports `half2` instructions for ISA compatibility (`platform_has_fast_fp16 == True`), **but** `GP107` executes FP16 at a **1:64 FP16-to-FP32 arithmetic throughput ratio**, so FP16 is not enabled by default.
-    - **`INT8` (`__dp4a`):** `sm_61` supports hardware 4-way 8-bit integer dot-product instructions (`__dp4a`, 32-bit `INT32` accumulation, 4:1 instruction throughput), reserved only as an optional later experiment.
-  - **VRAM & Process Isolation (~3.0 GB Usable VRAM under Windows WDDM):** All benchmarks default to `batch_size=1` and execute each backend in a separate child process so PyTorch and ONNX Runtime never share a CUDA context or host RAM footprint.
-  - **Zero System-Wide CUDA Toolkit Required:** `src/utils.py` registers `.venv`-local CUDA `11.8`, cuDNN `8.7`, and TensorRT `8.6.1` DLL directories via `os.add_dll_directory()` without modifying system `PATH` or importing `torch` inside ONNX Runtime / TensorRT workers.
+The verified machine runs Windows 11 Pro x64, NVIDIA driver 582.42 and a Quadro P1000 with 4,096 MiB of VRAM (Pascal GP107, compute capability 6.1). The results below apply to the pinned stack on this GPU. All four configurations use FP32 at batch size one.
+
+Each timed repeat starts a new process. ONNX Runtime and TensorRT workers load their CUDA libraries without importing PyTorch. `src/utils.py` registers project-local DLL directories for the current process, leaving the system CUDA installation and global PATH unchanged.
 
 ---
 
@@ -47,6 +40,7 @@ PyTorch (.pt, FP32)  ──►  ONNX (.onnx, Opset 12, FP32)  ──►  NVIDIA 
   - `torch==2.2.2+cu118`, `torchvision==0.17.2+cu118`, `ultralytics==8.2.103`
   - `onnx==1.16.1`, `onnxruntime-gpu==1.16.3`, `cuda-python==11.8.4`
   - `numpy==1.26.4`, `opencv-python==4.10.0.84`, `psutil==6.1.1`, `pytest==8.3.3`
+  - `pycocotools==2.0.10` for bounding-box evaluation with COCOeval
 - **NVIDIA TensorRT `8.6.1` (`v8.6.1.6`, CUDA 11.8):** Installed and validated in `.venv` from the official NVIDIA Windows x64 ZIP distribution.
 
 ---
@@ -100,9 +94,26 @@ run_pipeline.bat --stage tensorrt
 :: Validate a single image or folder with the same two isolated GPU workers
 run_pipeline.bat --stage tensorrt --source "D:\Test Images"
 
+:: Verify all artifacts, run the complete comparison and score all 5,000 validation images
+run_pipeline.bat --stage all --repeats 4
+
+:: Compare all four configurations with default timing settings
+run_pipeline.bat --stage benchmark
+
+:: Use custom timing images and a reproducible 500-image labeled validation subset
+run_pipeline.bat --stage benchmark --source "D:\Test Images" --accuracy-images 500
+
 :: Inspect all CLI options
 run_pipeline.bat --help
 ```
+
+### Final comparison
+
+Both `benchmark` and `all` check the official model artifacts, acquire missing inputs and reuse the verified local engine. Both run the four-way comparison, numerical checks, separate TensorRT profiling and labeled accuracy evaluation. Interactive options 6 and 7 select these stages. The ONNX-only stage remains the default.
+
+The first comparison downloads about 1.07 GB into ignored `data/coco2017/`. It checks the two [official COCO archives](https://cocodataset.org/#download) against [published SHA-256 digests](https://github.com/tensorflow/datasets/blob/master/tensorflow_datasets/url_checksums/coco.txt) and reads the JPEGs directly from the ZIP. The subset option reduces inference and scoring time while using the same archives. The full run can take several minutes per configuration.
+
+Use at least 20 warm-ups, 100 measured frames and three repeats. Four repeats balance the order. The `--source` option changes timing and numerical inputs only. Labeled evaluation always uses COCO val2017. Each new `results/run_<timestamp>/` includes benchmark and comparison CSV/JSON, environment and validation records, profiling, annotated samples, nine charts, a log and `summary.md`.
 
 ### Native TensorRT workflow
 
@@ -130,40 +141,45 @@ Only load engines built in your trusted local environment. The loader checks the
 
 ---
 
-## 6. Actual Benchmark & Validation Results (`Quadro P1000`, `FP32`, `640×640`, `Batch=1`)
+## 6. Measured performance and accuracy
 
-Measured in isolated child processes via `run_pipeline.bat --stage onnx` (`results/run_20261226_004036/`, `20` warm-up + `2 × 100` measured iterations per worker across `COCO128`; historical Phase 2 baseline `results/run_20261226_001449/` preserved at `26.45 ms` / `37.80 FPS`):
+On the Quadro P1000, **TensorRT delivered 49.27 FPS including image decoding**, up from 32.70 FPS with PyTorch. Its mean core latency fell by 37.55% versus PyTorch and 40.80% versus ONNX Runtime (ORT) IOBinding.
 
-| Metric | PyTorch FP32 (Phase 3 Re-run) | ONNX Runtime (`standard`) | ONNX Runtime (`iobinding`) | ORT `iobinding` vs. PyTorch |
-| :--- | ---: | ---: | ---: | ---: |
-| **Artifact Size on Disk** | `6.246 MB` *(FP16 ckpt)* | `12.229 MB` *(FP32 weights)* | `12.229 MB` *(FP32 weights)* | `+95.79%` |
-| **Model / Session Load** | `124.57 ms` | `198.24 ms` | `211.23 ms` | `+69.57%` |
-| **Preprocessing (Mean)** | `2.15 ms` | `2.08 ms` | `2.10 ms` | — |
-| **Host-to-Device (Mean)** | `1.08 ms` | *(in `session.run`)* | **`1.03 ms`** | `-4.80%` |
-| **GPU Forward Pass (Mean)** | **`21.20 ms`** | *(combined: `25.99 ms`)* | **`23.47 ms`** | `+10.71%` (`0.903x`) |
-| **Device-to-Host (Mean)** | `0.88 ms` | *(in `session.run`)* | **`0.30 ms`** | **`-65.96%` (`3.11x` faster)** |
-| **Postprocessing (Mean)** | `0.97 ms` | `0.99 ms` | `0.96 ms` | — |
-| **Core End-to-End (Mean / P95 / P99)** | **`26.40` / `27.77` / `30.94 ms`** | `29.05` / `29.86` / `30.47 ms` | **`27.86` / `28.84` / `29.12 ms`** | `+5.53%` (`-4.10%` vs `standard`) |
-| **Core End-to-End Application FPS** | **`37.88 FPS`** | `34.42 FPS` | **`35.89 FPS`** | `-5.25%` (`+4.27%` vs `standard`) |
-| **End-to-End FPS (incl. Disk Decode)** | `33.81 FPS` | `31.06 FPS` | `32.29 FPS` | `-4.50%` |
-| **Peak Process Physical RAM (RSS)** | `592.60 MiB` | **`443.93 MiB`** | **`445.32 MiB`** | **`-147.28 MiB` (`-24.85%`)** |
-| **Incremental Device VRAM (`nvidia-smi`)** | `+120.0 MiB` | `+157.0 MiB` | `+157.0 MiB` | `+37.0 MiB` |
+The 26 December 2026 run used `run_pipeline.bat --stage all --repeats 4` with YOLOv8n FP32, 640 × 640 and batch 1. Each configuration ran in four fresh processes, starting first once. Each process used 20 warm-ups followed by the same first 100 sorted COCO128 images. Results pool 400 measured frames per configuration. Timing used confidence 0.25 and class-aware NMS at IoU 0.45.
 
-### Key Findings & Numerical Fidelity (`130` Images, `91,728,000` Tensor Elements)
-- **GPU Execution Verified:** ONNX Runtime profiler confirmed **`177 / 177` runtime nodes executed on `CUDAExecutionProvider`** (`0` CPU nodes, `0` PyTorch imports).
-- **100% Detection Agreement:** Across all `130` images (`605` total objects), raw FP32 tensors matched PyTorch with `max_abs_error = 0.004211` and `mean_abs_error = 1.06e-6` (`100.0%` pass rate at `rtol=1e-3, atol=1e-4`), yielding **`130 / 130` exact detection count & class agreement** and **`min_matched_box_iou = 0.999917`**.
-- **Trade-off Summary:** `IOBinding` with preallocated `cudaMalloc` / `cudaMallocHost` buffers accelerated D2H copies by **`3.11×`** and improved ONNX Runtime E2E FPS by **`+4.27%`** over `session.run()`, while reducing host process RAM by **`-24.85%` (`-147.3 MiB`)** compared to PyTorch. Static FP32 ONNX Runtime `1.16.3` remains `+5.53%` slower in E2E latency than PyTorch eager on `GP107` because `Conv` (`64` nodes) and `QuickGelu` SiLU (`57` nodes) execute as separate global-memory kernels — a bottleneck targeted by native TensorRT `8.6.1` layer fusion in Phase 4.
+| Backend | Forward ms | Combined ms | Core ms | Core P95 ms | Core FPS | With decode ms | With decode FPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PyTorch | 22.013 | 24.214 | 27.724 | 29.797 | 36.07 | 30.583 | 32.70 |
+| ORT Standard | — | 27.133 | 30.603 | 34.090 | 32.68 | 33.624 | 29.74 |
+| ORT IOBinding | 24.387 | 25.917 | 29.248 | 31.822 | 34.19 | 32.181 | 31.07 |
+| TensorRT | 11.853 | 14.086 | 17.314 | 18.804 | 57.76 | 20.294 | 49.27 |
+
+Forward measures synchronized wall time with data on the GPU. Combined includes input and output transfers. ORT Standard exposes only the combined call. Core adds preprocessing and postprocessing. The last two columns also include file reading and decoding. FPS uses the corresponding mean latency. Combined speedup for TensorRT was 1.719× versus PyTorch and 1.840× versus ORT IOBinding.
+
+| Backend | Peak process RAM MiB | Incremental VRAM MiB | Artifact MiB | COCO mAP50 % | COCO mAP50–95 % |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PyTorch | 601.48 | 119.25 | 6.246 | 51.38149 | 36.56572 |
+| ORT Standard | 448.50 | 142.50 | 12.229 | 51.38148 | 36.56572 |
+| ORT IOBinding | 450.79 | 151.00 | 12.229 | 51.38148 | 36.56572 |
+| TensorRT | 296.47 | 98.50 | 19.067 | 51.38148 | 36.56571 |
+
+RAM is the highest process peak working set across repeats. VRAM averages each repeat's sampled device peak minus its own pre-load baseline. Other Windows applications can affect readings and short peaks can be missed. TensorRT reduced peak RAM by 50.71% versus PyTorch while increasing artifact size by 12.82 MiB. Both ORT configurations used less RAM and more incremental VRAM than PyTorch, with higher core latency.
+
+### Accuracy and profiling
+
+- All four configurations ran separately on **all 5,000 COCO val2017 images** with official instance annotations. COCOeval scored bounding boxes at confidence above 0.001, NMS IoU 0.70 and a 100-detection limit. TensorRT mAP50–95 was 0.00001473 percentage points below PyTorch. All four achieved 71.42242% micro precision and 50.24632% micro recall at score ≥ 0.25 and IoU 0.50.
+- On the separate 128-image numerical check, IOBinding and TensorRT each matched all 597 PyTorch detections. The minimum matched box IoU was 0.999917 and 0.999969 respectively.
+- Separate `trtexec` profiling found 221 engine layers, including 57 grouped Sigmoid and Mul operations. Detection-head entries accounted for 33.08% of profiled time. Named tactics were available only from a separate diagnostic build. The measured engine stores layer names only.
+- The reused artifacts recorded 1.802 s for ONNX export and 121.062 s for engine building. These one-time costs, profiling and accuracy evaluation are outside frame timing.
+
+The local run is `results/run_20261226_014003/`. See the generated `summary.md`, `benchmark.json`, `comparison.csv`, `accuracy_metrics.json` and `profiling_summary.json` for full details. New executions create a separate directory.
 
 ---
 
-### TensorRT FP32 validation
-
-On the Quadro P1000, the engine build took 121.06 seconds and produced a 19,993,052-byte plan. All 91,728,000 raw output elements passed `rtol=1e-3`, `atol=1e-4` against PyTorch. Across COCO128 and two public samples, classes and counts agreed on 130/130 images. All 605 boxes matched, with minimum IoU 0.999969 and maximum confidence difference 0.000003. This smoke test measures agreement. TensorRT throughput and labeled mAP remain pending.
-
-## 7. Automated Testing (43 tests, 29 CPU and 14 GPU)
+## 7. Automated Testing (55 tests, 40 CPU and 15 GPU)
 
 ```bat
-:: Run CPU unit tests (CLI, DLLs, spaced paths, letterbox, NumPy NMS, ONNX schema checks, class-aware matching)
+:: Run CPU unit tests including COCO scoring, benchmark metrics and report generation
 .\.venv\Scripts\python.exe -m pytest -m cpu -v
 
 :: Run GPU integration tests (PyTorch, ORT IOBinding/profiler/isolation, TensorRT runtime, 17-image parity, batch stages)
@@ -177,23 +193,29 @@ On the Quadro P1000, the engine build took 121.06 seconds and produced a 19,993,
 ```text
 yolo-inference-optimization/
 ├── models/                         # Local checkpoint, ONNX, engine and provenance metadata (git-ignored)
-├── data/                           # COCO128 test subset & public visual samples (git-ignored)
+├── data/                           # COCO128, official COCO val2017 archives and public samples (ignored)
 ├── src/
 │   ├── __init__.py
 │   ├── utils.py                    # Process-local DLL loader, telemetry, SHA-256 & atomic downloads
 │   ├── export_onnx.py              # Static FP32 Opset-12 ONNX exporter & structural validator
 │   ├── build_tensorrt.py           # FP32 builder and local engine verification
 │   ├── inference.py                # Shared preprocessing, postprocessing and three GPU backends
-│   └── benchmark.py                # Process-isolated benchmark runner, 130-image validator & chart generator
+│   ├── benchmark.py                # Pipeline CLI, isolated timing and numerical checks
+│   ├── comparison.py               # Rotating worker order and pooled results
+│   ├── accuracy.py                 # COCO archive verification and labeled bbox evaluation
+│   ├── profiling.py                # Engine inspection and isolated trtexec profiling
+│   └── reports.py                  # Final CSV, JSON, Markdown and charts
 ├── tests/
 │   ├── conftest.py                 # Pytest CPU/GPU markers & .venv temp directory isolation
 │   ├── test_environment.py         # Environment & synthetic GPU runtime checks
 │   ├── test_pytorch_inference.py   # Shared contract, NMS, Ultralytics parity & baseline tests
 │   ├── test_onnx_inference.py      # ONNX export, structure, IOBinding, isolation & parity tests
-│   └── test_tensorrt_inference.py  # Engine checks, CUDA execution, buffer reuse and parity
+│   ├── test_tensorrt_inference.py  # Engine checks, CUDA execution, buffer reuse and parity
+│   ├── test_benchmark.py           # Worker rotation, timing, resource cleanup, batch routing and charts
+│   └── test_accuracy_evaluation.py # COCO mapping, selection, scores and crowd handling
 ├── results/                        # Non-overwriting run_<timestamp>/ reports & charts (git-ignored)
 ├── setup.bat                       # Idempotent Windows environment setup & GPU validator
-├── run_pipeline.bat                # Pipeline launcher (baseline, export, onnx and tensorrt)
+├── run_pipeline.bat                # Pipeline launcher (baseline, export, onnx, tensorrt, benchmark and all)
 ├── requirements.txt                # Pinned Python 3.10 + CUDA 11.8 dependencies
 ├── README.md                       # Project documentation
 └── .gitignore
@@ -203,6 +225,9 @@ yolo-inference-optimization/
 
 ## 9. Troubleshooting
 
+- For a COCO checksum error, move the flagged ZIP aside, verify free disk space and rerun the comparison. The pipeline refuses to overwrite a mismatched archive.
+- For missing `trtexec.exe`, verify the `bin` directory of the local TensorRT SDK. The detailed tactic inspection builds a separate plan in memory and caches only its inspection data inside `.venv/cache/`.
+
 - **`run_pipeline.bat` reports `.venv` missing or dependencies mismatched:** Run `setup.bat` first.
 - **ONNX Runtime `LoadLibrary failed with error 126`:** Call `src.utils.register_process_dll_directories()` before importing `onnxruntime` so Windows resolves `.venv`-local CUDA 11.8 and cuDNN 8.7 DLLs without a global CUDA Toolkit.
 - **Corrupt or outdated `models/yolov8n.onnx`:** Re-export cleanly via `.\.venv\Scripts\python.exe -m src.export_onnx --force`.
@@ -210,6 +235,8 @@ yolo-inference-optimization/
 ---
 
 ## 10. Model & Dataset Licensing
+
+- COCO 2017 validation uses the official 5,000 images and instance annotations. Review the [COCO terms](https://cocodataset.org/#termsofuse) and individual image licenses before redistribution. The archives remain local.
 
 - **Model (`yolov8n.pt` / `yolov8n.onnx`):** Derived from official Ultralytics YOLOv8n (`v8.2.0`, `.pt` SHA-256 `f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36`, `.onnx` SHA-256 `080d6f6f01abd35959f5c481ef0c97b8863a29c7420cc767e7ef4febfcf522a0`), licensed under **GNU AGPL-3.0** (https://github.com/ultralytics/ultralytics).
 - **Test Dataset (`COCO128`):** Curated 128-image MS COCO `train2017` subset (`coco128.zip` SHA-256 `61e5e3028863d8ffc3b81d6a514603954889f0edd5e4b44c4ce60b2da99aeb8e`), governed by the **COCO Consortium Terms of Use / CC BY 4.0** and respective Flickr image licenses.

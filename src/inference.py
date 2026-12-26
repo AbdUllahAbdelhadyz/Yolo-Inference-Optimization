@@ -706,6 +706,7 @@ def ensure_coco128_dataset(
 
     reused_existing = False
     archive_sha256: str | None = None
+    prev_meta = {}
     if metadata_path.is_file():
         try:
             prev_meta = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -779,10 +780,13 @@ def ensure_coco128_dataset(
         "image_count": len(existing_imgs),
         "total_images_size_mb": round(total_bytes / (1024 * 1024), 3),
         "license": OFFICIAL_COCO128_LICENSE,
-        "usage_scope": "Functional smoke testing and baseline latency/consistency verification only (Phase 2-4).",
+        "usage_scope": "Functional smoke testing and baseline latency/consistency verification only.",
         "reused_existing": reused_existing,
     }
-    metadata_path.write_text(json.dumps(dataset_info, indent=2), encoding="utf-8")
+    if reused_existing and prev_meta.get("usage_scope"):
+        dataset_info["usage_scope"] = prev_meta["usage_scope"]
+    if dataset_info != prev_meta:
+        metadata_path.write_text(json.dumps(dataset_info, indent=2), encoding="utf-8")
     return dataset_info
 
 
@@ -813,7 +817,7 @@ class PyTorchBackend:
     ) -> None:
         if precision.lower() != "fp32":
             raise ValueError(
-                f"Phase 2 PyTorch baseline requires `fp32` precision, got `{precision}`. "
+                f"PyTorch baseline requires `fp32` precision, got `{precision}`. "
                 "Why: Pascal GP107 (SM 6.1) has a 1:64 FP16 throughput ratio and requires FP32 baseline. "
                 "Next: Use `--precision fp32`."
             )
@@ -1059,7 +1063,7 @@ class OnnxRuntimeBackend:
         gpu_mem_limit_mb: int = 1024,
     ) -> None:
         if precision.lower() != "fp32":
-            raise ValueError(f"Phase 3 ONNX Runtime baseline requires `fp32` precision, got `{precision}`.")
+            raise ValueError(f"ONNX Runtime baseline requires `fp32` precision, got `{precision}`.")
         mode_norm = execution_mode.strip().lower()
         if mode_norm not in ("iobinding", "standard"):
             raise ValueError(f"execution_mode must be `'iobinding'` or `'standard'`, got `{execution_mode}`.")
@@ -1397,7 +1401,7 @@ class OnnxRuntimeBackend:
         sess_options = ort.SessionOptions()
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_options.enable_profiling = True
-        sess_options.profile_file_prefix = str(prof_dir / "ort_phase3_profile")
+        sess_options.profile_file_prefix = str(prof_dir / "ort_inference_profile")
         sess_options.log_severity_level = 3
 
         profile_path: Path | None = None
@@ -1822,8 +1826,16 @@ class TensorRTBackend:
             self.close()
             raise
 
-    def infer_raw(self, input_tensor: np.ndarray, copy_output: bool = True) -> np.ndarray:
-        """Execute on one stream. A borrowed output expires on the next call or close()."""
+    def synchronize(self) -> None:
+        """Wait for the TensorRT CUDA stream without affecting unrelated streams."""
+        from src.build_tensorrt import cuda_call
+
+        if self._stream is None:
+            raise RuntimeError("Load the TensorRT engine before synchronizing.")
+        cuda_call(self._cuda.cudaStreamSynchronize, self._stream)
+
+    def host_to_device(self, input_tensor: np.ndarray) -> None:
+        """Stage input in pinned memory and enqueue its transfer."""
         from src.build_tensorrt import cuda_call
 
         if self.context is None:
@@ -1832,17 +1844,32 @@ class TensorRTBackend:
                 or not input_tensor.flags.c_contiguous or not np.isfinite(input_tensor).all()):
             raise ValueError("Use contiguous finite FP32 input shaped (1, 3, 640, 640).")
         cuda = self._cuda
-        src, dst = self._host["images"], self._host["output0"]
+        src = self._host["images"]
         np.copyto(src, input_tensor)
         cuda_call(cuda.cudaMemcpyAsync, self._device["images"], src.ctypes.data,
                   src.nbytes, cuda.cudaMemcpyKind.cudaMemcpyHostToDevice, self._stream)
+
+    def forward_raw(self) -> None:
+        """Enqueue inference with pre-bound GPU tensors."""
         if not self.context.execute_async_v3(int(self._stream)):
             raise RuntimeError("TensorRT execution failed. Check GPU memory and rebuild the engine.")
+
+    def device_to_host(self, copy_output: bool = False) -> np.ndarray:
+        """Wait for the output copy. Borrowed memory expires at the next call or close."""
+        from src.build_tensorrt import cuda_call
+
+        cuda = self._cuda
+        dst = self._host["output0"]
         cuda_call(cuda.cudaMemcpyAsync, dst.ctypes.data, self._device["output0"],
                   dst.nbytes, cuda.cudaMemcpyKind.cudaMemcpyDeviceToHost, self._stream)
-        cuda_call(cuda.cudaStreamSynchronize, self._stream)
-        validate_raw_output(dst)
+        self.synchronize()
         return dst.copy() if copy_output else dst
+
+    def infer_raw(self, input_tensor: np.ndarray, copy_output: bool = True) -> np.ndarray:
+        """Execute on one stream. A borrowed output expires on the next call or close()."""
+        self.host_to_device(input_tensor)
+        self.forward_raw()
+        return validate_raw_output(self.device_to_host(copy_output))
 
     def predict_image(
         self, image_path: Path, conf_threshold: float = DEFAULT_CONF_THRESHOLD,
@@ -1876,6 +1903,25 @@ class TensorRTBackend:
 # ============================================================================
 # 7. Standalone Inference CLI (`python -m src.inference`)
 # ============================================================================
+
+
+BACKENDS = ("pytorch", "onnx_standard", "onnx_iobinding", "tensorrt")
+
+
+def create_backend(
+    kind: str, model: Path | None = None, device: str = "cuda:0", imgsz: int = 640,
+) -> PyTorchBackend | OnnxRuntimeBackend | TensorRTBackend:
+    """Construct one FP32 backend without loading any other runtime."""
+    base = utils.get_repo_root() / "models" / "yolov8n"
+    size = (imgsz, imgsz)
+    if kind == "pytorch":
+        return PyTorchBackend(model or base.with_suffix(".pt"), device=device, input_size=size)
+    if kind in ("onnx_standard", "onnx_iobinding"):
+        return OnnxRuntimeBackend(model or base.with_suffix(".onnx"), device=device, input_size=size,
+                                  execution_mode=kind.removeprefix("onnx_"))
+    if kind == "tensorrt" and (model is None or model.resolve() == base.with_suffix(".engine")):
+        return TensorRTBackend(device=device, input_size=size)
+    raise ValueError(f"Unknown backend or incompatible artifact for {kind}. Use the project models.")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

@@ -280,11 +280,11 @@ def export_yolov8n_to_onnx(
     log = logger or utils.configure_logging()
 
     if batch_size != 1:
-        raise ValueError(f"Phase 3 fixed-shape ONNX export requires `batch_size=1`, got {batch_size}.")
+        raise ValueError(f"Fixed-shape ONNX export requires `batch_size=1`, got {batch_size}.")
     if imgsz <= 0 or imgsz % 32 != 0:
         raise ValueError(f"`imgsz` must be a positive multiple of 32, got {imgsz}.")
     if opset != DEFAULT_ONNX_OPSET:
-        raise ValueError(f"Phase 3 baseline requires ONNX opset {DEFAULT_ONNX_OPSET}, got {opset}.")
+        raise ValueError(f"The baseline requires ONNX opset {DEFAULT_ONNX_OPSET}, got {opset}.")
 
     expected_in_shape = [1, 3, imgsz, imgsz]
     num_anchors = (imgsz // 8) ** 2 + (imgsz // 16) ** 2 + (imgsz // 32) ** 2
@@ -332,7 +332,7 @@ def export_yolov8n_to_onnx(
 
             if source_matches:
                 log.info(
-                    "Reusing verified existing ONNX model: `%s` (%.3f MB, Opset %d, SHA-256: %s)",
+                    "Reusing verified existing ONNX model: `%s` (%.3f MiB, Opset %d, SHA-256: %s)",
                     resolved_onnx,
                     structural["file_size_mb"],
                     structural["primary_opset"],
@@ -478,7 +478,7 @@ def export_yolov8n_to_onnx(
     }
     metadata_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
     log.info(
-        "ONNX export & structural check PASSED in %.2f ms -> `%s` (%.3f MB, %d nodes, SHA-256: %s)",
+        "ONNX export & structural check PASSED in %.2f ms -> `%s` (%.3f MiB, %d nodes, SHA-256: %s)",
         export_elapsed_ms,
         resolved_onnx,
         structural["file_size_mb"],

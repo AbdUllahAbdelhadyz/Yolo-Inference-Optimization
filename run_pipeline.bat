@@ -11,6 +11,9 @@ setlocal EnableExtensions
 ::   run_pipeline.bat --stage export
 ::   run_pipeline.bat --stage onnx
 ::   run_pipeline.bat --stage tensorrt
+::   run_pipeline.bat --stage benchmark
+::   run_pipeline.bat --stage all
+::   run_pipeline.bat --stage benchmark --accuracy-images 500
 ::   run_pipeline.bat --stage onnx --source "D:\TestImages"
 ::   run_pipeline.bat --help
 :: ============================================================================

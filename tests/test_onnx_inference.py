@@ -158,16 +158,16 @@ def test_relative_change_and_speedup_calculations() -> None:
 
 @pytest.mark.cpu
 def test_run_pipeline_bat_stage_routing() -> None:
-    """The launcher must accept available stages and block future stages with exit code 2."""
-    for st in ("baseline", "export", "onnx", "tensorrt"):
+    """The launcher must accept available stages and reject unknown stages with exit code 2."""
+    for st in ("baseline", "export", "onnx", "tensorrt", "benchmark", "all"):
         assert benchmark.validate_stage_selection(st) == st
 
-    with pytest.raises(ValueError, match="Phase 5"):
-        benchmark.validate_stage_selection("benchmark")
+    with pytest.raises(ValueError, match="Unknown pipeline stage"):
+        benchmark.validate_stage_selection("unsupported")
 
     bat_path = utils.get_repo_root() / "run_pipeline.bat"
     proc = subprocess.run(
-        ["cmd.exe", "/c", str(bat_path), "--stage", "benchmark"],
+        ["cmd.exe", "/c", str(bat_path), "--stage", "unsupported"],
         cwd=str(utils.get_repo_root()),
         capture_output=True,
         text=True,
@@ -175,7 +175,7 @@ def test_run_pipeline_bat_stage_routing() -> None:
         check=False,
     )
     assert proc.returncode == 2
-    assert "Phase 5" in (proc.stdout + proc.stderr)
+    assert "Unknown pipeline stage" in (proc.stdout + proc.stderr)
 
 
 # ============================================================================

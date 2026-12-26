@@ -1,18 +1,20 @@
 """Reproducible process-isolated GPU benchmarking, numerical validation, and reporting.
 
 Supports:
-    - `--stage baseline` : Standalone PyTorch FP32 baseline benchmark (Phase 2).
+    - `--stage baseline` : Standalone PyTorch FP32 baseline benchmark.
     - `--stage export`   : YOLOv8n PyTorch (.pt) -> ONNX (.onnx, Opset 12) conversion & validation.
     - `--stage onnx`     : Process-isolated PyTorch FP32 vs. ONNX Runtime GPU (`standard` and
                            `iobinding` modes) benchmark, 130-image raw numerical & class-aware
-                           detection validation, and comparison charts (Phase 3).
+                           detection validation, and comparison charts.
     - `--stage tensorrt` : Local FP32 engine build, native inference and PyTorch parity.
+    - `--stage benchmark` and `--stage all` : Four isolated FP32 configurations,
+      native profiling, numerical agreement and COCO validation.
 
 Measurement Boundaries:
     - Each backend/mode runs in its own isolated child Python process so CUDA contexts,
       caching allocators, and host RSS memory never contaminate subsequent backends.
-    - In `pytorch` and `onnx_iobinding` modes, H2D transfer, CUDA-event-timed GPU kernel
-      execution, and D2H transfer are physically isolated and synchronized.
+    - PyTorch, IOBinding and TensorRT use synchronized wall times for host-to-device
+      staging, resident forward execution and device-to-host transfer.
     - In `onnx_standard` mode (`session.run`), ONNX Runtime combines H2D copy, GPU compute,
       and D2H copy inside a single C++ `Run()` call; this measurement is explicitly labeled
       `combined_h2d_compute_d2h_ms` rather than mislabeled as isolated GPU kernel compute.
@@ -40,13 +42,9 @@ import numpy as np
 
 from src import export_onnx, inference, utils
 
-IMPLEMENTED_STAGES: tuple[str, ...] = ("baseline", "export", "onnx", "tensorrt")
-PLANNED_FUTURE_STAGES: dict[str, str] = {
-    "benchmark": "Phase 5 (Full 3-backend benchmarking, labeled mAP accuracy validation, and reporting)",
-    "all": "Phase 5-6 (Complete PyTorch -> ONNX -> TensorRT end-to-end pipeline)",
-}
+IMPLEMENTED_STAGES = ("baseline", "export", "onnx", "tensorrt", "benchmark", "all")
 
-HISTORICAL_PHASE2_REFERENCE: dict[str, Any] = {
+HISTORICAL_PYTORCH_REFERENCE: dict[str, Any] = {
     "run_id": "run_20261226_001449",
     "gpu_inference_mean_ms": 21.0508,
     "end_to_end_mean_ms": 26.4516,
@@ -136,6 +134,7 @@ def _execute_backend_worker(
     repeats: int,
     collect_samples_count: int = 0,
     samples_output_dir: Path | None = None,
+    profile_onnx: bool = True,
 ) -> dict[str, Any]:
     """Run inside a dedicated child process to benchmark a single backend without contamination."""
     is_onnx = worker_kind in ("onnx_standard", "onnx_iobinding")
@@ -148,31 +147,17 @@ def _execute_backend_worker(
     if gpu_before:
         vram_samples_used_mb.append(float(gpu_before["vram_used_mb"]))
 
-    backend: inference.PyTorchBackend | inference.OnnxRuntimeBackend
-    if worker_kind == "pytorch":
-        backend = inference.PyTorchBackend(
-            weights_path=model_path,
-            device=device,
-            input_size=(imgsz, imgsz),
-            precision="fp32",
-        )
-    elif worker_kind in ("onnx_standard", "onnx_iobinding"):
-        mode = "iobinding" if worker_kind == "onnx_iobinding" else "standard"
-        backend = inference.OnnxRuntimeBackend(
-            onnx_path=model_path,
-            device=device,
-            input_size=(imgsz, imgsz),
-            precision="fp32",
-            execution_mode=mode,
-        )
-    else:
-        raise ValueError(f"Unsupported benchmark worker kind `{worker_kind}`.")
-
-    model_load_ms = round(backend.load(), 4)
+    backend = inference.create_backend(worker_kind, model_path, device, imgsz)
+    telemetry = [gpu_before]
+    load_start = time.perf_counter()
+    backend.load()
+    backend.synchronize()
+    model_load_ms = round((time.perf_counter() - load_start) * 1000, 4)
     rss_after_load_mb = utils.get_process_rss_mb()
     rss_peak_mb = rss_after_load_mb
 
     gpu_after_load = utils.query_nvidia_smi()
+    telemetry.append(gpu_after_load)
     if gpu_after_load:
         vram_samples_used_mb.append(float(gpu_after_load["vram_used_mb"]))
 
@@ -231,10 +216,6 @@ def _execute_backend_worker(
             backend.reset_peak_memory()
             import torch
 
-            use_pt_cuda_events = backend.device.type == "cuda"
-        else:
-            use_pt_cuda_events = False
-
         # Measured repeats
         for rep in range(repeats):
             rep_e2e: list[float] = []
@@ -243,74 +224,35 @@ def _execute_backend_worker(
             for idx in range(measured_iterations):
                 img_p = image_paths[idx % len(image_paths)]
 
+                backend.synchronize()
                 t_disk0 = time.perf_counter()
                 orig_bgr = inference.load_image_bgr(img_p)
                 t_disk1 = time.perf_counter()
 
-                backend.synchronize()
-                t_e2e0 = time.perf_counter()
+                t_e2e0 = t_disk1
 
                 inp_tensor, meta = inference.preprocess_array(orig_bgr, target_size=(imgsz, imgsz))
                 t_pre1 = time.perf_counter()
 
-                if isinstance(backend, inference.PyTorchBackend):
+                if worker_kind == "onnx_standard":
+                    raw_host = backend.infer_raw(inp_tensor, copy_output=False)
+                else:
                     dev_inp = backend.host_to_device(inp_tensor)
                     backend.synchronize()
                     t_h2d1 = time.perf_counter()
-
-                    if use_pt_cuda_events:
-                        ev0 = torch.cuda.Event(enable_timing=True)
-                        ev1 = torch.cuda.Event(enable_timing=True)
-                        ev0.record()
+                    if isinstance(backend, inference.PyTorchBackend):
                         raw_dev = backend.forward_raw(dev_inp)
-                        ev1.record()
-                        backend.synchronize()
-                        infer_ms = float(ev0.elapsed_time(ev1))
                     else:
-                        t_inf0 = time.perf_counter()
-                        raw_dev = backend.forward_raw(dev_inp)
-                        infer_ms = (time.perf_counter() - t_inf0) * 1000.0
-
-                    t_d2h0 = time.perf_counter()
-                    raw_host = backend.device_to_host(raw_dev)
+                        backend.forward_raw()
                     backend.synchronize()
-                    t_d2h1 = time.perf_counter()
+                    t_infer1 = time.perf_counter()
+                    if isinstance(backend, inference.PyTorchBackend):
+                        raw_host = backend.device_to_host(raw_dev)
+                        del dev_inp, raw_dev
+                    else:
+                        raw_host = backend.device_to_host(copy_output=False)
 
-                    h2d_ms = (t_h2d1 - t_pre1) * 1000.0
-                    d2h_ms = (t_d2h1 - t_d2h0) * 1000.0
-                    all_h2d_ms.append(h2d_ms)
-                    all_gpu_infer_ms.append(infer_ms)
-                    all_d2h_ms.append(d2h_ms)
-                    rep_gpu.append(infer_ms)
-                    del dev_inp, raw_dev
-                elif worker_kind == "onnx_iobinding":
-                    assert isinstance(backend, inference.OnnxRuntimeBackend)
-                    backend.host_to_device(inp_tensor)
-                    backend.synchronize()
-                    t_h2d1 = time.perf_counter()
-
-                    infer_ms = backend.forward_iobinding_timed()
-
-                    t_d2h0 = time.perf_counter()
-                    raw_host = backend.device_to_host(copy_output=False)
-                    t_d2h1 = time.perf_counter()
-
-                    h2d_ms = (t_h2d1 - t_pre1) * 1000.0
-                    d2h_ms = (t_d2h1 - t_d2h0) * 1000.0
-                    all_h2d_ms.append(h2d_ms)
-                    all_gpu_infer_ms.append(infer_ms)
-                    all_d2h_ms.append(d2h_ms)
-                    rep_gpu.append(infer_ms)
-                else:
-                    # onnx_standard: session.run combines H2D + GPU Compute + D2H synchronously
-                    assert isinstance(backend, inference.OnnxRuntimeBackend)
-                    t_run0 = time.perf_counter()
-                    raw_host = backend.infer_raw(inp_tensor, copy_output=False)
-                    t_run1 = time.perf_counter()
-                    comb_ms = (t_run1 - t_run0) * 1000.0
-                    all_combined_session_ms.append(comb_ms)
-                    rep_gpu.append(comb_ms)
-
+                # All three D2H implementations return host-readable, synchronized arrays.
                 t_post0 = time.perf_counter()
                 _ = inference.postprocess_predictions(
                     raw_host,
@@ -327,6 +269,15 @@ def _execute_backend_worker(
                 post_ms = (t_post1 - t_post0) * 1000.0
                 e2e_ms = (t_post1 - t_e2e0) * 1000.0
 
+                combined = (t_post0 - t_pre1) * 1000.0
+                all_combined_session_ms.append(combined)
+                if worker_kind != "onnx_standard":
+                    all_h2d_ms.append((t_h2d1 - t_pre1) * 1000)
+                    all_gpu_infer_ms.append((t_infer1 - t_h2d1) * 1000)
+                    all_d2h_ms.append((t_post0 - t_infer1) * 1000)
+                    rep_gpu.append(all_gpu_infer_ms[-1])
+                else:
+                    rep_gpu.append(combined)
                 all_image_decode_ms.append(disk_ms)
                 all_preprocess_ms.append(pre_ms)
                 all_postprocess_ms.append(post_ms)
@@ -337,10 +288,11 @@ def _execute_backend_worker(
                 if idx in sample_checkpoints:
                     rss_peak_mb = max(rss_peak_mb, utils.get_process_rss_mb())
                     snap = utils.query_nvidia_smi()
+                    telemetry.append(snap)
                     if snap:
                         vram_samples_used_mb.append(float(snap["vram_used_mb"]))
                     if cuda_driver_free_mb is None:
-                        if isinstance(backend, inference.PyTorchBackend) and use_pt_cuda_events:
+                        if isinstance(backend, inference.PyTorchBackend):
                             fb, tb = torch.cuda.mem_get_info(backend.device)
                             cuda_driver_free_mb = round(fb / (1024 * 1024), 1)
                             cuda_driver_total_mb = round(tb / (1024 * 1024), 1)
@@ -369,11 +321,18 @@ def _execute_backend_worker(
         )
         rss_peak_mb = max(rss_peak_mb, utils.get_process_rss_mb())
         gpu_after = utils.query_nvidia_smi()
+        telemetry.append(gpu_after)
         if gpu_after:
             vram_samples_used_mb.append(float(gpu_after["vram_used_mb"]))
 
+        # Windows PeakWorkingSetSize captures transient allocations between telemetry samples.
+        import psutil
+
+        peak_wset = getattr(psutil.Process().memory_info(), "peak_wset", 0)
+        rss_peak_mb = max(rss_peak_mb, round(peak_wset / 1024**2, 3))
+
         # Outside timed loop: profiler check (for onnx_iobinding) & visual samples if requested
-        if worker_kind == "onnx_iobinding" and isinstance(backend, inference.OnnxRuntimeBackend):
+        if profile_onnx and worker_kind == "onnx_iobinding" and isinstance(backend, inference.OnnxRuntimeBackend):
             sample_img = inference.load_image_bgr(image_paths[0])
             sample_inp, _ = inference.preprocess_array(sample_img, target_size=(imgsz, imgsz))
             profiler_summary = backend.profile_gpu_execution(sample_inp)
@@ -420,14 +379,14 @@ def _execute_backend_worker(
 
     rss_after_cleanup_mb = utils.get_process_rss_mb()
 
-    isolated_gpu_available = worker_kind in ("pytorch", "onnx_iobinding")
+    isolated_gpu_available = worker_kind != "onnx_standard"
     latencies: dict[str, Any] = {
         "image_decode_disk": compute_latency_stats(all_image_decode_ms),
         "preprocess": compute_latency_stats(all_preprocess_ms),
         "host_to_device": compute_latency_stats(all_h2d_ms) if isolated_gpu_available else None,
         "gpu_inference": compute_latency_stats(all_gpu_infer_ms) if isolated_gpu_available else None,
         "device_to_host": compute_latency_stats(all_d2h_ms) if isolated_gpu_available else None,
-        "combined_h2d_compute_d2h": compute_latency_stats(all_combined_session_ms) if not isolated_gpu_available else None,
+        "combined_h2d_compute_d2h": compute_latency_stats(all_combined_session_ms),
         "postprocess": compute_latency_stats(all_postprocess_ms),
         "end_to_end": compute_latency_stats(all_e2e_ms),
         "end_to_end_with_disk_read": compute_latency_stats(all_e2e_disk_ms),
@@ -455,18 +414,22 @@ def _execute_backend_worker(
 
     return {
         "worker_kind": worker_kind,
-        "backend": "pytorch" if worker_kind == "pytorch" else "onnxruntime",
+        "backend": "onnxruntime" if is_onnx else worker_kind,
         "execution_mode": "pytorch_eager_fused" if worker_kind == "pytorch" else worker_kind.replace("onnx_", ""),
-        "isolated_gpu_kernel_timing_available": isolated_gpu_available,
-        "gpu_timing_label": (
-            "CUDA hardware event GPU kernel forward pass"
-            if worker_kind == "pytorch"
-            else (
-                "Synchronized ORT CUDA compute stream execution on pre-bound GPU buffers (run_with_iobinding + synchronize_outputs)"
-                if worker_kind == "onnx_iobinding"
-                else "Combined H2D + GPU Compute + D2H synchronous session.run()"
-            )
-        ),
+        "isolated_forward_timing_available": isolated_gpu_available,
+        "gpu_timing_label": "Synchronized forward wall time" if isolated_gpu_available else "Combined session.run",
+        "telemetry_samples": telemetry,
+        "samples_ms": {
+            "image_decode_disk": all_image_decode_ms,
+            "preprocess": all_preprocess_ms,
+            "host_to_device": all_h2d_ms,
+            "gpu_inference": all_gpu_infer_ms,
+            "device_to_host": all_d2h_ms,
+            "combined_h2d_compute_d2h": all_combined_session_ms,
+            "postprocess": all_postprocess_ms,
+            "end_to_end": all_e2e_ms,
+            "end_to_end_with_disk_read": all_e2e_disk_ms,
+        },
         "pytorch_imported_in_worker": not inference.OnnxRuntimeBackend.is_pytorch_absent(),
         "model_path": str(model_path),
         "model_size_bytes": model_path.stat().st_size,
@@ -942,7 +905,7 @@ def run_isolated_numerical_validation(
 # ============================================================================
 
 
-def _generate_phase3_charts(charts_dir: Path, worker_results: dict[str, dict[str, Any]]) -> list[str]:
+def _generate_onnx_charts(charts_dir: Path, worker_results: dict[str, dict[str, Any]]) -> list[str]:
     """Render readable PNG comparison charts for latency, FPS, VRAM, host RAM, and model size."""
     utils.configure_local_runtime_dirs()
     import matplotlib
@@ -978,16 +941,15 @@ def _generate_phase3_charts(charts_dir: Path, worker_results: dict[str, dict[str
     x = np.arange(len(labels))
     width = 0.34
     compute_vals = [
-        pt["latencies_ms"]["gpu_inference"]["mean_ms"],
-        ort_std["latencies_ms"]["combined_h2d_compute_d2h"]["mean_ms"],
-        ort_iob["latencies_ms"]["gpu_inference"]["mean_ms"],
+        worker["latencies_ms"]["combined_h2d_compute_d2h"]["mean_ms"]
+        for worker in (pt, ort_std, ort_iob)
     ]
     e2e_vals = [
         pt["latencies_ms"]["end_to_end"]["mean_ms"],
         ort_std["latencies_ms"]["end_to_end"]["mean_ms"],
         ort_iob["latencies_ms"]["end_to_end"]["mean_ms"],
     ]
-    b1 = ax.bar(x - width / 2, compute_vals, width, label="GPU Forward (*ORT Standard = H2D+Run+D2H)", color="#4C72B0")
+    b1 = ax.bar(x - width / 2, compute_vals, width, label="Combined H2D, inference and D2H", color="#4C72B0")
     b2 = ax.bar(x + width / 2, e2e_vals, width, label="Core End-to-End Latency (Preprocess -> NMS)", color="#55A868")
     _annotate_bars(ax, b1, "{:.2f} ms")
     _annotate_bars(ax, b2, "{:.2f} ms")
@@ -1075,13 +1037,13 @@ def _generate_phase3_charts(charts_dir: Path, worker_results: dict[str, dict[str
     plt.close(fig)
     saved_files.append(p4.name)
 
-    # Chart 5: Model Artifact File Size on Disk (MB)
+    # Chart 5: Model Artifact File Size on Disk (MiB)
     fig, ax = plt.subplots(figsize=(7.0, 4.5), dpi=150)
     m_labels = ["PyTorch Checkpoint\n(yolov8n.pt)", "ONNX Opset 12 FP32\n(yolov8n.onnx)"]
     m_sizes = [pt["model_size_mb"], ort_iob["model_size_mb"]]
     bars = ax.bar(np.arange(2), m_sizes, width=0.45, color=["#4C72B0", "#55A868"])
-    _annotate_bars(ax, bars, "{:.3f} MB")
-    ax.set_ylabel("Artifact File Size (MB)")
+    _annotate_bars(ax, bars, "{:.3f} MiB")
+    ax.set_ylabel("Artifact File Size (MiB)")
     ax.set_title("Model File Size Comparison on Disk")
     ax.set_xticks(np.arange(2))
     ax.set_xticklabels(m_labels)
@@ -1103,7 +1065,7 @@ def _write_multi_worker_benchmark_csv(csv_path: Path, workers: list[dict[str, An
         lat = w["latencies_ms"]
         mem = w["memory"]
         thr = w["throughput"]
-        iso = w["isolated_gpu_kernel_timing_available"]
+        iso = w["isolated_forward_timing_available"]
         rows.append(
             {
                 "worker_kind": w["worker_kind"],
@@ -1122,7 +1084,7 @@ def _write_multi_worker_benchmark_csv(csv_path: Path, workers: list[dict[str, An
                 "gpu_inference_p95_ms": lat["gpu_inference"]["p95_ms"] if iso else "",
                 "gpu_inference_p99_ms": lat["gpu_inference"]["p99_ms"] if iso else "",
                 "d2h_mean_ms": lat["device_to_host"]["mean_ms"] if iso else "",
-                "combined_session_run_mean_ms": lat["combined_h2d_compute_d2h"]["mean_ms"] if not iso else "",
+                "combined_h2d_compute_d2h_mean_ms": lat["combined_h2d_compute_d2h"]["mean_ms"],
                 "postprocess_mean_ms": lat["postprocess"]["mean_ms"],
                 "end_to_end_mean_ms": lat["end_to_end"]["mean_ms"],
                 "end_to_end_median_ms": lat["end_to_end"]["median_ms"],
@@ -1146,26 +1108,18 @@ def _write_multi_worker_benchmark_csv(csv_path: Path, workers: list[dict[str, An
         writer.writerows(rows)
 
 
-def _build_phase3_comparison(worker_results: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _build_onnx_comparison(worker_results: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Compute speedup, latency delta, FPS gain, and resource deltas vs. PyTorch FP32 baseline."""
     pt = worker_results["pytorch"]
     ort_std = worker_results["onnx_standard"]
     ort_iob = worker_results["onnx_iobinding"]
 
-    pt_h2d_gpu_d2h = (
-        pt["latencies_ms"]["host_to_device"]["mean_ms"]
-        + pt["latencies_ms"]["gpu_inference"]["mean_ms"]
-        + pt["latencies_ms"]["device_to_host"]["mean_ms"]
-    )
-    iob_h2d_gpu_d2h = (
-        ort_iob["latencies_ms"]["host_to_device"]["mean_ms"]
-        + ort_iob["latencies_ms"]["gpu_inference"]["mean_ms"]
-        + ort_iob["latencies_ms"]["device_to_host"]["mean_ms"]
-    )
+    pt_h2d_gpu_d2h = pt["latencies_ms"]["combined_h2d_compute_d2h"]["mean_ms"]
+    iob_h2d_gpu_d2h = ort_iob["latencies_ms"]["combined_h2d_compute_d2h"]["mean_ms"]
 
     return {
         "reference_backend": "pytorch",
-        "historical_phase2_reference": HISTORICAL_PHASE2_REFERENCE,
+        "historical_pytorch_reference": HISTORICAL_PYTORCH_REFERENCE,
         "onnx_standard_vs_pytorch": {
             "core_end_to_end_ms": compute_relative_change(
                 pt["latencies_ms"]["end_to_end"]["mean_ms"],
@@ -1194,7 +1148,7 @@ def _build_phase3_comparison(worker_results: dict[str, dict[str, Any]]) -> dict[
             "model_size_mb": compute_relative_change(pt["model_size_mb"], ort_std["model_size_mb"]),
         },
         "onnx_iobinding_vs_pytorch": {
-            "gpu_kernel_inference_ms": compute_relative_change(
+            "gpu_forward_ms": compute_relative_change(
                 pt["latencies_ms"]["gpu_inference"]["mean_ms"],
                 ort_iob["latencies_ms"]["gpu_inference"]["mean_ms"],
             ),
@@ -1261,7 +1215,7 @@ def _write_comparison_csv(csv_path: Path, comparison: dict[str, Any]) -> None:
         writer.writerows(rows)
 
 
-def _write_phase3_summary_md(
+def _write_onnx_summary_md(
     md_path: Path,
     run_id: str,
     export_meta: dict[str, Any],
@@ -1269,7 +1223,7 @@ def _write_phase3_summary_md(
     comparison: dict[str, Any],
     num_val: dict[str, Any],
 ) -> None:
-    """Generate comprehensive Markdown summary report for a Phase 3 ONNX run."""
+    """Generate comprehensive Markdown summary report for an ONNX run."""
     pt = workers["pytorch"]
     ort_std = workers["onnx_standard"]
     ort_iob = workers["onnx_iobinding"]
@@ -1280,11 +1234,11 @@ def _write_phase3_summary_md(
     prof = ort_iob.get("onnx_profiler_verification") or {}
 
     lines = [
-        f"# Phase 3 ONNX Runtime GPU Benchmark & Validation Summary (`{run_id}`)",
+        f"# ONNX Runtime GPU Benchmark & Validation Summary (`{run_id}`)",
         "",
         "## 1. Artifact Provenance",
-        f"- **Source PyTorch Checkpoint:** `{export_meta['source_checkpoint_path']}` (`{round(export_meta['source_checkpoint_size_bytes'] / (1024 * 1024), 3)} MB`, SHA-256: `{export_meta['source_checkpoint_sha256']}`)",
-        f"- **Exported ONNX Model:** `{export_meta['onnx_path']}` (`{export_meta['onnx_size_mb']} MB`, Opset `{export_meta['structural_validation']['primary_opset']}`, Nodes `{export_meta['structural_validation']['num_nodes']}`, SHA-256: `{export_meta['onnx_sha256']}`)",
+        f"- **Source PyTorch Checkpoint:** `{export_meta['source_checkpoint_path']}` (`{round(export_meta['source_checkpoint_size_bytes'] / (1024 * 1024), 3)} MiB`, SHA-256: `{export_meta['source_checkpoint_sha256']}`)",
+        f"- **Exported ONNX Model:** `{export_meta['onnx_path']}` (`{export_meta['onnx_size_mb']} MiB`, Opset `{export_meta['structural_validation']['primary_opset']}`, Nodes `{export_meta['structural_validation']['num_nodes']}`, SHA-256: `{export_meta['onnx_sha256']}`)",
         "",
         "## 2. Process-Isolated Latency & Throughput Comparison (`FP32`, `1x3x640x640`)",
         "",
@@ -1293,7 +1247,8 @@ def _write_phase3_summary_md(
         f"| Model / Session Load (ms) | {pt['model_load_ms']:.2f} | {ort_std['model_load_ms']:.2f} | {ort_iob['model_load_ms']:.2f} | — |",
         f"| Preprocessing Mean (ms) | {pt['latencies_ms']['preprocess']['mean_ms']:.3f} | {ort_std['latencies_ms']['preprocess']['mean_ms']:.3f} | {ort_iob['latencies_ms']['preprocess']['mean_ms']:.3f} | — |",
         f"| Host-to-Device Mean (ms) | {pt['latencies_ms']['host_to_device']['mean_ms']:.3f} | *(in session.run)* | {ort_iob['latencies_ms']['host_to_device']['mean_ms']:.3f} | — |",
-        f"| GPU Forward Mean (ms) | {pt['latencies_ms']['gpu_inference']['mean_ms']:.3f} | *(combined: {ort_std['latencies_ms']['combined_h2d_compute_d2h']['mean_ms']:.3f})* | {ort_iob['latencies_ms']['gpu_inference']['mean_ms']:.3f} | {cmp_iob['gpu_kernel_inference_ms']['percent_change']:+.2f}% ({cmp_iob['gpu_kernel_inference_ms']['speedup_ratio']:.2f}x) |",
+        f"| Synchronized Forward Mean (ms) | {pt['latencies_ms']['gpu_inference']['mean_ms']:.3f} | N/A | {ort_iob['latencies_ms']['gpu_inference']['mean_ms']:.3f} | {cmp_iob['gpu_forward_ms']['percent_change']:+.2f}% ({cmp_iob['gpu_forward_ms']['speedup_ratio']:.2f}x) |",
+        f"| Combined Mean (ms) | {pt['latencies_ms']['combined_h2d_compute_d2h']['mean_ms']:.3f} | {ort_std['latencies_ms']['combined_h2d_compute_d2h']['mean_ms']:.3f} | {ort_iob['latencies_ms']['combined_h2d_compute_d2h']['mean_ms']:.3f} | {cmp_iob['combined_h2d_compute_d2h_ms']['percent_change']:+.2f}% |",
         f"| Device-to-Host Mean (ms) | {pt['latencies_ms']['device_to_host']['mean_ms']:.3f} | *(in session.run)* | {ort_iob['latencies_ms']['device_to_host']['mean_ms']:.3f} | — |",
         f"| Postprocessing Mean (ms) | {pt['latencies_ms']['postprocess']['mean_ms']:.3f} | {ort_std['latencies_ms']['postprocess']['mean_ms']:.3f} | {ort_iob['latencies_ms']['postprocess']['mean_ms']:.3f} | — |",
         f"| **Core End-to-End Mean (ms)** | **{pt['latencies_ms']['end_to_end']['mean_ms']:.3f}** | **{ort_std['latencies_ms']['end_to_end']['mean_ms']:.3f}** | **{ort_iob['latencies_ms']['end_to_end']['mean_ms']:.3f}** | **{cmp_iob['core_end_to_end_ms']['percent_change']:+.2f}% ({cmp_iob['core_end_to_end_ms']['speedup_ratio']:.2f}x)** |",
@@ -1302,7 +1257,7 @@ def _write_phase3_summary_md(
         f"| End-to-End FPS (incl. Disk Decode) | {pt['throughput']['end_to_end_with_disk_read_fps']:.2f} | {ort_std['throughput']['end_to_end_with_disk_read_fps']:.2f} | {ort_iob['throughput']['end_to_end_with_disk_read_fps']:.2f} | — |",
         f"| Incremental Device VRAM Delta (MiB) | +{pt['memory']['device_gpu_vram_mb']['incremental_peak_delta_mb']} | +{ort_std['memory']['device_gpu_vram_mb']['incremental_peak_delta_mb']} | +{ort_iob['memory']['device_gpu_vram_mb']['incremental_peak_delta_mb']} | {cmp_iob['device_vram_delta_mb']['delta']:+.1f} MiB |",
         f"| Peak Process RSS RAM (MiB) | {pt['memory']['process_ram_mb']['rss_peak_during_benchmark_mb']:.2f} | {ort_std['memory']['process_ram_mb']['rss_peak_during_benchmark_mb']:.2f} | {ort_iob['memory']['process_ram_mb']['rss_peak_during_benchmark_mb']:.2f} | {cmp_iob['process_rss_peak_mb']['delta']:+.2f} MiB |",
-        f"| Model File Size (MB) | {pt['model_size_mb']:.3f} | {ort_std['model_size_mb']:.3f} | {ort_iob['model_size_mb']:.3f} | {cmp_iob['model_size_mb']['percent_change']:+.2f}% |",
+        f"| Model File Size (MiB) | {pt['model_size_mb']:.3f} | {ort_std['model_size_mb']:.3f} | {ort_iob['model_size_mb']:.3f} | {cmp_iob['model_size_mb']['percent_change']:+.2f}% |",
         "",
         "## 3. GPU Profiler & Numerical Validation Summary",
         f"- **ONNX Runtime Worker PyTorch Isolation:** `pytorch_imported = {ort_iob['pytorch_imported_in_worker']}`",
@@ -1319,7 +1274,7 @@ def _write_phase3_summary_md(
 # ============================================================================
 
 
-def run_onnx_phase3_stage(
+def run_onnx_stage(
     source: Path | None = None,
     pt_weights_path: Path | None = None,
     onnx_weights_path: Path | None = None,
@@ -1337,13 +1292,13 @@ def run_onnx_phase3_stage(
     results_root: Path | None = None,
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
-    """Execute complete Phase 3 ONNX export/validation, isolated benchmarks, and comparison reporting."""
+    """Execute complete ONNX export/validation, isolated benchmarks, and comparison reporting."""
     log = logger or utils.configure_logging()
 
     if batch_size != 1:
-        raise ValueError(f"Phase 3 fixed-shape pipeline requires `--batch-size 1`, got {batch_size}.")
+        raise ValueError(f"fixed-shape pipeline requires `--batch-size 1`, got {batch_size}.")
     if precision.lower() != "fp32":
-        raise ValueError(f"Phase 3 pipeline requires `--precision fp32`, got `{precision}`.")
+        raise ValueError(f"pipeline requires `--precision fp32`, got `{precision}`.")
     if imgsz <= 0 or imgsz % 32 != 0:
         raise ValueError(f"`--imgsz` must be a positive multiple of 32, got {imgsz}.")
     if warmup_iterations < 0 or measured_iterations < 1 or repeats < 1:
@@ -1355,7 +1310,7 @@ def run_onnx_phase3_stage(
     file_handler = utils.add_file_log_handler(log, run_dir / "run.log")
 
     try:
-        log.info("=== Phase 3: ONNX Export, Validation & Process-Isolated GPU Benchmark (`%s`) ===", run_dir.name)
+        log.info("=== ONNX Export, Validation & Process-Isolated GPU Benchmark (`%s`) ===", run_dir.name)
         utils.configure_local_runtime_dirs()
 
         # 1. Ensure model artifacts & test dataset
@@ -1456,8 +1411,8 @@ def run_onnx_phase3_stage(
         )
 
         # 4. Compute comparisons, render charts, and save structured outputs
-        comparison_payload = _build_phase3_comparison(worker_results)
-        chart_files = _generate_phase3_charts(run_dir / "charts", worker_results)
+        comparison_payload = _build_onnx_comparison(worker_results)
+        chart_files = _generate_onnx_charts(run_dir / "charts", worker_results)
 
         ram_total_mb, ram_avail_mb = utils.get_host_ram_mb()
         environment_payload = {
@@ -1481,7 +1436,7 @@ def run_onnx_phase3_stage(
         benchmark_payload = {
             "run_id": run_dir.name,
             "timestamp": environment_payload["timestamp"],
-            "phase": "Phase 3 - ONNX Conversion, Validation and GPU Inference",
+            "stage": "onnx",
             "configuration": {
                 "stage": "onnx",
                 "device": device,
@@ -1527,7 +1482,7 @@ def run_onnx_phase3_stage(
             [worker_results["pytorch"], worker_results["onnx_standard"], worker_results["onnx_iobinding"]],
         )
         _write_comparison_csv(run_dir / "comparison.csv", comparison_payload)
-        _write_phase3_summary_md(
+        _write_onnx_summary_md(
             run_dir / "summary.md",
             run_id=run_dir.name,
             export_meta=export_meta,
@@ -1536,7 +1491,7 @@ def run_onnx_phase3_stage(
             num_val=numerical_report,
         )
 
-        log.info("Phase 3 ONNX benchmark & validation complete. Artifacts written to `%s`.", run_dir)
+        log.info("ONNX benchmark & validation complete. Artifacts written to `%s`.", run_dir)
         return {
             "run_dir": str(run_dir),
             "benchmark": benchmark_payload,
@@ -1548,8 +1503,8 @@ def run_onnx_phase3_stage(
         file_handler.close()
 
 
-# Keep Phase 2 standalone baseline runner intact
-def _write_phase2_single_csv(csv_path: Path, worker_res: dict[str, Any], cfg: dict[str, Any]) -> None:
+# Standalone PyTorch baseline CSV
+def _write_baseline_csv(csv_path: Path, worker_res: dict[str, Any], cfg: dict[str, Any]) -> None:
     """Write single-row benchmark.csv for standalone `--stage baseline` runs."""
     lat = worker_res["latencies_ms"]
     mem = worker_res["memory"]
@@ -1678,7 +1633,7 @@ def run_pytorch_baseline_stage(
             json.dumps({"backend": "pytorch", "images": predictions}, indent=2),
             encoding="utf-8",
         )
-        _write_phase2_single_csv(run_dir / "benchmark.csv", w_res, cfg)
+        _write_baseline_csv(run_dir / "benchmark.csv", w_res, cfg)
         (run_dir / "summary.md").write_text(
             f"# PyTorch FP32 Baseline Summary (`{run_dir.name}`)\n\n"
             f"- **GPU Forward Mean:** `{w_res['latencies_ms']['gpu_inference']['mean_ms']:.3f} ms`\n"
@@ -1695,6 +1650,33 @@ def run_pytorch_baseline_stage(
 # ============================================================================
 # 5. Interactive Menu & CLI Entry Point
 # ============================================================================
+
+
+def prepare_models(rebuild: bool, logger: logging.Logger) -> dict:
+    """Acquire missing artifacts and verify trusted engine provenance in isolation."""
+    from src import build_tensorrt as builder
+
+    pt = builder.ONNX.with_suffix(".pt")
+    if not pt.is_file():
+        logger.info("Downloading the official YOLOv8n checkpoint")
+        utils.download_file_atomic(inference.OFFICIAL_YOLOV8N_URL, pt, expected_sha256=builder.CHECKPOINT_SHA256)
+    if utils.compute_sha256(pt) != builder.CHECKPOINT_SHA256:
+        raise ValueError("Unexpected checkpoint hash. Restore official yolov8n.pt before continuing.")
+    if not builder.ONNX.is_file():
+        logger.info("Exporting the missing static ONNX model")
+        subprocess.run([sys.executable, "-m", "src.export_onnx"], check=True)
+
+    logger.info("Checking the local TensorRT engine. A new build may take several minutes.")
+    cmd = [sys.executable, "-m", "src.build_tensorrt"]
+    if rebuild:
+        cmd.append("--rebuild-engine")
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    diagnostics = (proc.stdout + proc.stderr).strip()
+    if proc.returncode:
+        raise RuntimeError(f"TensorRT builder failed. {diagnostics}")
+    logger.info("%s", diagnostics.removeprefix("[INFO] "))
+    engine = json.loads(builder.METADATA.read_text(encoding="utf-8"))
+    return engine
 
 
 def run_tensorrt_stage(
@@ -1720,26 +1702,8 @@ def run_tensorrt_stage(
     handler = utils.add_file_log_handler(logger, run_dir / "run.log")
     try:
         logger.info("TensorRT FP32 validation output %s", run_dir)
+        engine = prepare_models(args.rebuild_engine, logger)
         pt = builder.ONNX.with_suffix(".pt")
-        if not pt.is_file():
-            logger.info("Downloading the official YOLOv8n checkpoint")
-            utils.download_file_atomic(inference.OFFICIAL_YOLOV8N_URL, pt, expected_sha256=builder.CHECKPOINT_SHA256)
-        if utils.compute_sha256(pt) != builder.CHECKPOINT_SHA256:
-            raise ValueError("Unexpected checkpoint hash. Restore official yolov8n.pt before continuing.")
-        if not builder.ONNX.is_file():
-            logger.info("Exporting the missing static ONNX model")
-            subprocess.run([sys.executable, "-m", "src.export_onnx"], check=True)
-
-        logger.info("Checking the local TensorRT engine. A new build may take several minutes.")
-        cmd = [sys.executable, "-m", "src.build_tensorrt"]
-        if args.rebuild_engine:
-            cmd.append("--rebuild-engine")
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        diagnostics = (proc.stdout + proc.stderr).strip()
-        if proc.returncode:
-            raise RuntimeError(f"TensorRT builder failed. {diagnostics}")
-        logger.info("%s", diagnostics.removeprefix("[INFO] "))
-        engine = json.loads(builder.METADATA.read_text(encoding="utf-8"))
         environment = {
             "engine": engine, "packages": utils.get_installed_package_versions(),
             "python": platform.python_version(), "platform": platform.platform(),
@@ -1781,13 +1745,15 @@ def run_tensorrt_stage(
 def _prompt_interactive_options() -> tuple[str, Path | None] | None:
     """Display interactive stage selector when `run_pipeline.bat` is run without arguments."""
     print("============================================================================")
-    print(" YOLO Inference Optimization Pipeline (Implemented: Phases 1 - 4)")
+    print(" YOLO Inference Optimization Pipeline")
     print("============================================================================")
-    print("  [1] Run Phase 3 ONNX Runtime GPU inference, validation & comparison (Default)")
-    print("  [2] Run Phase 3 ONNX Runtime GPU on a custom image or folder path")
+    print("  [1] Run ONNX Runtime GPU inference, validation & comparison (Default)")
+    print("  [2] Run ONNX Runtime GPU on a custom image or folder path")
     print("  [3] Export YOLOv8n PyTorch (.pt) -> ONNX (.onnx, Opset 12) only")
-    print("  [4] Run Phase 2 PyTorch FP32 baseline only")
+    print("  [4] Run PyTorch FP32 baseline only")
     print("  [5] Build or reuse TensorRT FP32 engine and validate detections")
+    print("  [6] Benchmark all four configurations and evaluate COCO accuracy")
+    print("  [7] Prepare artifacts and run the full comparison")
     print("  [Q] Quit")
     choice = input("Select option [1]: ").strip().lower()
 
@@ -1804,9 +1770,11 @@ def _prompt_interactive_options() -> tuple[str, Path | None] | None:
         return "baseline", None
     if choice == "5":
         return "tensorrt", None
+    if choice in ("6", "7"):
+        return ("benchmark" if choice == "6" else "all"), None
     if choice in ("q", "quit", "exit"):
         return None
-    raise ValueError(f"Unrecognized menu selection `{choice}`. Choose 1 to 5 or Q.")
+    raise ValueError(f"Unrecognized menu selection `{choice}`. Choose 1 to 7 or Q.")
 
 
 def validate_stage_selection(stage: str) -> str:
@@ -1814,12 +1782,6 @@ def validate_stage_selection(stage: str) -> str:
     normalized = stage.strip().lower()
     if normalized in IMPLEMENTED_STAGES:
         return normalized
-    if normalized in PLANNED_FUTURE_STAGES:
-        raise ValueError(
-            f"Pipeline stage `{normalized}` is not implemented yet. "
-            f"Why: `{normalized}` belongs to {PLANNED_FUTURE_STAGES[normalized]}. "
-            f"Next: Use one of the implemented stages: {', '.join(IMPLEMENTED_STAGES)}."
-        )
     raise ValueError(
         f"Unknown pipeline stage `{stage}`. "
         f"Supported stages are {', '.join(IMPLEMENTED_STAGES)}."
@@ -1836,7 +1798,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--stage",
         type=str,
         default=None,
-        help="Pipeline stage to execute: baseline, export, onnx or tensorrt.",
+        help="Choose baseline, export, onnx, tensorrt, benchmark or all.",
     )
     parser.add_argument(
         "--source",
@@ -1865,7 +1827,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-det", type=int, default=inference.DEFAULT_MAX_DETECTIONS, help="Max detections (default: 300).")
     parser.add_argument("--warmup", type=int, default=20, help="Warm-up iterations (default: 20).")
     parser.add_argument("--iterations", type=int, default=100, help="Measured iterations per repeat (default: 100).")
-    parser.add_argument("--repeats", type=int, default=2, help="Measured benchmark repeats in `--stage onnx` (default: 2).")
+    parser.add_argument("--repeats", type=int, help="Repeats (default 2 for onnx, 3 for benchmark/all).")
+    parser.add_argument("--accuracy-images", type=int, choices=(500, 5000), default=5000,
+                        help="COCO val2017 evaluation size for benchmark/all (default 5000).")
     parser.add_argument("--sample-count", type=int, default=8, help="Annotated visual samples to save (default: 8).")
     parser.add_argument("--force-export", action="store_true", help="Force ONNX re-export even if valid artifact exists.")
     parser.add_argument("--rebuild-engine", action="store_true", help="Rebuild the local TensorRT engine.")
@@ -1903,6 +1867,7 @@ def main(argv: list[str] | None = None) -> int:
             repeats=int(req["repeats"]),
             collect_samples_count=int(req.get("collect_samples_count", 0)),
             samples_output_dir=Path(req["samples_output_dir"]) if req.get("samples_output_dir") else None,
+            profile_onnx=req.get("profile_onnx", True),
         )
         args.internal_worker_out.write_text(json.dumps(res), encoding="utf-8")
         return 0
@@ -1955,11 +1920,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             selected_stage = validate_stage_selection(args.stage or "onnx")
 
+        if selected_stage in ("benchmark", "all"):
+            from src.comparison import run_comparison
+
+            run_comparison(args, selected_source, logger)
+            return 0
         if selected_stage == "tensorrt":
             run_tensorrt_stage(args, selected_source, logger)
             return 0
         if args.rebuild_engine:
-            raise ValueError("--rebuild-engine requires --stage tensorrt.")
+            raise ValueError("--rebuild-engine requires --stage tensorrt, benchmark or all.")
         if selected_stage == "export":
             rec = export_onnx.export_yolov8n_to_onnx(
                 weights_path=args.weights,
@@ -1996,7 +1966,7 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("Baseline output directory: %s", res["run_dir"])
             return 0
 
-        res = run_onnx_phase3_stage(
+        res = run_onnx_stage(
             source=selected_source,
             pt_weights_path=args.weights,
             onnx_weights_path=args.onnx_model,
@@ -2009,7 +1979,7 @@ def main(argv: list[str] | None = None) -> int:
             max_detections=args.max_det,
             warmup_iterations=args.warmup,
             measured_iterations=args.iterations,
-            repeats=args.repeats,
+            repeats=2 if args.repeats is None else args.repeats,
             sample_count=args.sample_count,
             results_root=args.results_dir,
             logger=logger,

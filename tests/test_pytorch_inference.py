@@ -243,7 +243,7 @@ def test_run_pipeline_bat_cli_validation_and_unimplemented_stages() -> None:
     assert help_proc.returncode == 0
     assert "--stage" in help_proc.stdout
 
-    unimpl_stage = next(iter(benchmark.PLANNED_FUTURE_STAGES))
+    unimpl_stage = "unsupported"
     unimpl_proc = subprocess.run(
         ["cmd.exe", "/c", str(bat_path), "--stage", unimpl_stage],
         cwd=str(utils.get_repo_root()),
@@ -253,7 +253,7 @@ def test_run_pipeline_bat_cli_validation_and_unimplemented_stages() -> None:
         check=False,
     )
     assert unimpl_proc.returncode == 2
-    assert "not implemented yet" in (unimpl_proc.stdout + unimpl_proc.stderr)
+    assert "Unknown pipeline stage" in (unimpl_proc.stdout + unimpl_proc.stderr)
 
     missing_src_proc = subprocess.run(
         ["cmd.exe", "/c", str(bat_path), "--stage", "baseline", "--source", "D:\\Nonexistent Dir With Spaces"],

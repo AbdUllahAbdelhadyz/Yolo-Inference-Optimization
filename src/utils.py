@@ -346,7 +346,8 @@ def query_nvidia_smi() -> dict[str, Any] | None:
         proc = subprocess.run(
             [
                 "nvidia-smi",
-                "--query-gpu=index,name,driver_version,memory.total,memory.free,memory.used,compute_cap,temperature.gpu,pstate",
+                "--query-gpu=index,name,driver_version,memory.total,memory.free,memory.used,"
+                "compute_cap,temperature.gpu,pstate,utilization.gpu,clocks.current.sm,clocks.current.memory",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -377,6 +378,9 @@ def query_nvidia_smi() -> dict[str, Any] | None:
             "compute_capability": parts[6],
             "temperature_c": temp_val,
             "power_state": parts[8],
+            "utilization_pct": float(parts[9]) if len(parts) > 9 and parts[9].isdigit() else None,
+            "sm_clock_mhz": float(parts[10]) if len(parts) > 10 and parts[10].isdigit() else None,
+            "memory_clock_mhz": float(parts[11]) if len(parts) > 11 and parts[11].isdigit() else None,
         }
     except (FileNotFoundError, subprocess.SubprocessError, ValueError):
         return None
@@ -503,6 +507,7 @@ def get_installed_package_versions() -> dict[str, str | None]:
         "cuda-python",
         "psutil",
         "pytest",
+        "pycocotools",
     )
     versions: dict[str, str | None] = {}
     for pkg in packages:
@@ -690,7 +695,7 @@ def _validate_onnxruntime_worker() -> BackendValidationResult:
 
         graph = helper.make_graph(
             nodes=[matmul_node, add_node],
-            name="SyntheticPhase1CUDAValidation",
+            name="SyntheticCUDAValidation",
             inputs=[input_a, input_b],
             outputs=[output_y],
             initializer=[bias_init],
@@ -706,7 +711,7 @@ def _validate_onnxruntime_worker() -> BackendValidationResult:
 
         sess_options = ort.SessionOptions()
         sess_options.enable_profiling = True
-        sess_options.profile_file_prefix = str(get_repo_root() / "results" / "ort_phase1_profile")
+        sess_options.profile_file_prefix = str(get_repo_root() / "results" / "ort_environment_profile")
         sess_options.log_severity_level = 3
 
         # Request ONLY CUDAExecutionProvider so CPU fallback cannot masquerade as success.
@@ -1342,6 +1347,7 @@ def check_core_pip_dependencies() -> tuple[bool, list[str]]:
         "cuda-python": "11.8.4",
         "psutil": "6.1.1",
         "pytest": "8.3.3",
+        "pycocotools": "2.0.10",
     }
     mismatches: list[str] = []
     for pkg, req_ver in expected.items():
@@ -1363,7 +1369,7 @@ def _print_human_summary(report: dict[str, Any], logger: logging.Logger) -> int:
            pending manual download of the official NVIDIA TensorRT 8.6.1 Windows ZIP.
         1: One or more tested backends FAILED.
     """
-    logger.info("=== Phase 1 Environment & GPU Runtime Validation ===")
+    logger.info("=== Environment & GPU Runtime Validation ===")
     logger.info("Python: %s (%s)", report["python_version"], report["python_executable"])
     gpu = report.get("gpu_smi")
     if gpu:

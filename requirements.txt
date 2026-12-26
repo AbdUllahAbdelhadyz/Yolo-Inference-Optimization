@@ -13,6 +13,9 @@ ultralytics==8.2.103
 onnx==1.16.1
 onnxruntime-gpu==1.16.3
 
+# COCO bbox metrics on the 2017 validation split
+pycocotools==2.0.10
+
 # Official NVIDIA CUDA 11.8 Runtime Python bindings for native TensorRT GPU memory/streams
 cuda-python==11.8.4
 
