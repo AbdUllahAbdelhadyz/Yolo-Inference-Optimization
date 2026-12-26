@@ -99,9 +99,15 @@ def _score(run: Path, size: int, logger: logging.Logger) -> dict:
     for kind in inference.BACKENDS:
         logger.info("COCOeval %s on %d validation images", kind, size)
         temp = run / f"{kind}_accuracy.tmp"
-        subprocess.run([sys.executable, "-m", "src.accuracy", kind, str(temp), "--images", str(size)],
-                       check=True)
-        result = json.loads(temp.read_text(encoding="utf-8"))
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "src.accuracy", kind, str(temp), "--images", str(size)],
+                cwd=str(utils.get_repo_root()),
+                check=True,
+            )
+            result = json.loads(temp.read_text(encoding="utf-8"))
+        finally:
+            temp.unlink(missing_ok=True)
         for key in ("image_ids", "category_ids", "categories_with_ground_truth"):
             value = result.pop(key)
             if scores.setdefault(key, value) != value:
@@ -109,7 +115,6 @@ def _score(run: Path, size: int, logger: logging.Logger) -> dict:
         scores["backends"][kind] = result
         logger.info("%s AP50 %.6f, AP50-95 %.6f", kind, result["map50"], result["map50_95"])
         _save(run, "accuracy_metrics", scores)
-        temp.unlink()
     return scores
 
 
@@ -159,7 +164,11 @@ def run_comparison(args: argparse.Namespace, source: Path | None, logger: loggin
         workers = _measure(args, images, logger)
         _save(run, "benchmark", {"configuration": config, "backends": workers})
         logger.info("Inspecting TensorRT layers and profiling outside the clean benchmark")
-        subprocess.run([sys.executable, "-m", "src.profiling", str(run / "profiling_summary.json")], check=True)
+        subprocess.run(
+            [sys.executable, "-m", "src.profiling", str(run / "profiling_summary.json")],
+            cwd=str(utils.get_repo_root()),
+            check=True,
+        )
         logger.info("Checking numerical agreement on up to 130 timing-source images")
         kwargs = dict(pt_weights=builder.ONNX.with_suffix(".pt"), onnx_weights=builder.ONNX,
                       image_paths=images[:130], conf_threshold=args.conf,

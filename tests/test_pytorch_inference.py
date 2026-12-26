@@ -81,6 +81,12 @@ def test_image_loading_and_validation_with_spaces(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         inference.load_image_bgr(spaced_dir / "missing.jpg")
 
+    # Missing explicit --weights must return CLI code 2 without downloading/exporting into spaced_dir
+    assert inference.main(["--backend", "pytorch", "--weights", str(spaced_dir / "missing.pt"), "--source", str(valid_path)]) == 2
+    assert not (spaced_dir / "yolov8n.pt").exists()
+    assert inference.main(["--backend", "onnx", "--weights", str(spaced_dir / "missing.onnx"), "--source", str(valid_path)]) == 2
+    assert not (spaced_dir / "missing.onnx").exists()
+
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(
@@ -255,6 +261,9 @@ def test_run_pipeline_bat_cli_validation_and_unimplemented_stages() -> None:
     assert unimpl_proc.returncode == 2
     assert "Unknown pipeline stage" in (unimpl_proc.stdout + unimpl_proc.stderr)
 
+    results_root = utils.get_repo_root() / "results"
+    runs_before = set(results_root.glob("run_*"))
+
     missing_src_proc = subprocess.run(
         ["cmd.exe", "/c", str(bat_path), "--stage", "baseline", "--source", "D:\\Nonexistent Dir With Spaces"],
         cwd=str(utils.get_repo_root()),
@@ -265,6 +274,28 @@ def test_run_pipeline_bat_cli_validation_and_unimplemented_stages() -> None:
     )
     assert missing_src_proc.returncode == 2
     assert "does not exist" in (missing_src_proc.stdout + missing_src_proc.stderr)
+
+    missing_onnx_src_proc = subprocess.run(
+        ["cmd.exe", "/c", str(bat_path), "--stage", "onnx", "--source", "D:\\Nonexistent Dir With Spaces"],
+        cwd=str(utils.get_repo_root()),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert missing_onnx_src_proc.returncode == 2
+    assert "does not exist" in (missing_onnx_src_proc.stdout + missing_onnx_src_proc.stderr)
+
+    invalid_iters_proc = subprocess.run(
+        ["cmd.exe", "/c", str(bat_path), "--stage", "baseline", "--iterations", "0"],
+        cwd=str(utils.get_repo_root()),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert invalid_iters_proc.returncode == 2
+    assert set(results_root.glob("run_*")) == runs_before, "Failed CLI validation leaked an empty run_* directory!"
 
 
 # ============================================================================

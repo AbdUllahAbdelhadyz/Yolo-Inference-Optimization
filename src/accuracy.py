@@ -146,6 +146,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Use a new output path to preserve previous results.")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     prepare_dataset()
     metrics = evaluate_backend(args.backend, args.images)
     args.output.write_text(json.dumps(metrics, indent=2), encoding="utf-8")

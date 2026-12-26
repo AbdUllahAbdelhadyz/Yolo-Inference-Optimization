@@ -35,6 +35,11 @@ def test_tensorrt_rejects_unsupported_inputs() -> None:
         inference.TensorRTBackend(precision="fp16")
     with pytest.raises(ValueError, match="640"):
         inference.TensorRTBackend(input_size=(320, 320))
+    unloaded = inference.TensorRTBackend()
+    with pytest.raises(RuntimeError, match="load"):
+        unloaded.forward_raw()
+    with pytest.raises(RuntimeError, match="load"):
+        unloaded.device_to_host()
 
 
 @pytest.mark.cpu

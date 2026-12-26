@@ -53,7 +53,8 @@ def compare(rows: list[dict]) -> list[dict]:
             a, b = base[key], candidate[key]
             result[key + "_delta"] = b - a
             result[key + "_change_pct"] = (b / a - 1) * 100 if a else None
-        result["peak_ram_reduction_pct"] = -result["peak_ram_mib_change_pct"]
+        ram_change = result["peak_ram_mib_change_pct"]
+        result["peak_ram_reduction_pct"] = -ram_change if ram_change is not None else None
         for key in METRICS:
             a, b = base[key], candidate[key]
             result[key + "_delta_pp"] = (b - a) * 100 if None not in (a, b) else None
@@ -105,17 +106,18 @@ def _charts(run: Path, rows: list[dict], scores: dict) -> None:
         fig.text(0.05, 0.785, subtitle, fontsize=10, color="#456079")
         scale = 100 if unit == "%" else 1
         limit = 100 if unit == "%" else max(v for v in values if v is not None) * 1.28
+        x_span = max(1, limit)
         for idx, value in enumerate(values):
             if value is None:
-                ax.text(limit * 0.015, idx, "Unavailable", va="center", color="#526475")
+                ax.text(x_span * 0.015, idx, "Unavailable", va="center", color="#526475")
                 continue
             width = value * scale
             ax.barh(idx, width, height=0.58, color=COLORS[idx])
-            ax.text(width + limit * 0.015, idx, f"{width:.{decimals}f} {unit}", va="center",
+            ax.text(width + x_span * 0.015, idx, f"{width:.{decimals}f} {unit}", va="center",
                     fontsize=10, weight="bold", color="#213D54")
         ax.set_yticks(range(len(rows)), [LABELS[row["backend"]] for row in rows])
         ax.invert_yaxis()
-        ax.set_xlim(0, max(1, limit))
+        ax.set_xlim(0, x_span)
         ax.grid(axis="x", color="#DFE6ED")
         ax.set_axisbelow(True)
         ax.spines[:].set_visible(False)

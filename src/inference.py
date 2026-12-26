@@ -34,6 +34,7 @@ import gc
 import json
 import logging
 import shutil
+import subprocess
 import sys
 import time
 import zipfile
@@ -686,7 +687,14 @@ def ensure_yolov8n_weights(
         "license": OFFICIAL_YOLOV8N_LICENSE,
         "reused_existing": reused_existing,
     }
-    metadata_path.write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+    prev_meta: dict[str, Any] = {}
+    if metadata_path.is_file():
+        try:
+            prev_meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prev_meta = {}
+    if provenance != prev_meta:
+        metadata_path.write_text(json.dumps(provenance, indent=2), encoding="utf-8")
     return provenance
 
 
@@ -842,6 +850,8 @@ class PyTorchBackend:
 
     def load(self) -> float:
         """Initialize CUDA device, load fused FP32 YOLOv8n model in eval mode, and return load_ms."""
+        if self.model is not None:
+            raise RuntimeError("PyTorchBackend is already loaded. Call close() before reloading.")
         utils.configure_local_runtime_dirs()
         import torch
         from ultralytics import YOLO
@@ -1144,6 +1154,8 @@ class OnnxRuntimeBackend:
 
     def load(self) -> float:
         """Validate ONNX model, initialize CUDAExecutionProvider session, and allocate reusable buffers."""
+        if self.session is not None:
+            raise RuntimeError("OnnxRuntimeBackend is already loaded. Call close() before reloading.")
         utils.register_process_dll_directories(include_cuda=True, include_tensorrt=False)
         cuda_dirs = utils.find_cuda_dll_directories()
         _, missing_dlls, dll_errors = utils.check_dll_loading(utils.REQUIRED_CUDA11_DLLS, cuda_dirs)
@@ -1196,35 +1208,38 @@ class OnnxRuntimeBackend:
             )
 
         t0 = time.perf_counter()
+        try:
+            sess_options = ort.SessionOptions()
+            sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess_options.enable_mem_pattern = True
+            sess_options.enable_cpu_mem_arena = True
+            sess_options.log_severity_level = 3
 
-        sess_options = ort.SessionOptions()
-        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        sess_options.enable_mem_pattern = True
-        sess_options.enable_cpu_mem_arena = True
-        sess_options.log_severity_level = 3
-
-        session = ort.InferenceSession(
-            str(self.onnx_path),
-            sess_options=sess_options,
-            providers=self._build_cuda_provider_config(),
-        )
-        active_providers = session.get_providers()
-        if not active_providers or active_providers[0] != "CUDAExecutionProvider":
-            raise RuntimeError(
-                f"ONNX Runtime failed to activate `CUDAExecutionProvider` as primary provider (active: {active_providers}). "
-                "Silent CPU fallback is rejected."
+            session = ort.InferenceSession(
+                str(self.onnx_path),
+                sess_options=sess_options,
+                providers=self._build_cuda_provider_config(),
             )
+            active_providers = session.get_providers()
+            if not active_providers or active_providers[0] != "CUDAExecutionProvider":
+                raise RuntimeError(
+                    f"ONNX Runtime failed to activate `CUDAExecutionProvider` as primary provider (active: {active_providers}). "
+                    "Silent CPU fallback is rejected."
+                )
 
-        self.input_name = structural["input"]["name"]
-        self.output_name = structural["output"]["name"]
-        self.session = session
+            self.input_name = structural["input"]["name"]
+            self.output_name = structural["output"]["name"]
+            self.session = session
 
-        if self.execution_mode == "iobinding":
-            self._allocate_reusable_io_buffers()
+            if self.execution_mode == "iobinding":
+                self._allocate_reusable_io_buffers()
 
-        self.synchronize()
-        self.load_time_ms = (time.perf_counter() - t0) * 1000.0
-        return self.load_time_ms
+            self.synchronize()
+            self.load_time_ms = (time.perf_counter() - t0) * 1000.0
+            return self.load_time_ms
+        except BaseException:
+            self.close()
+            raise
 
     def _allocate_reusable_io_buffers(self) -> None:
         """Preallocate fixed-shape GPU device buffers and pinned host buffers for zero-alloc reuse."""
@@ -1851,6 +1866,8 @@ class TensorRTBackend:
 
     def forward_raw(self) -> None:
         """Enqueue inference with pre-bound GPU tensors."""
+        if self.context is None or self._stream is None:
+            raise RuntimeError("Call TensorRTBackend.load() before inference.")
         if not self.context.execute_async_v3(int(self._stream)):
             raise RuntimeError("TensorRT execution failed. Check GPU memory and rebuild the engine.")
 
@@ -1858,6 +1875,8 @@ class TensorRTBackend:
         """Wait for the output copy. Borrowed memory expires at the next call or close."""
         from src.build_tensorrt import cuda_call
 
+        if self.context is None or self._stream is None:
+            raise RuntimeError("Call TensorRTBackend.load() before inference.")
         cuda = self._cuda
         dst = self._host["output0"]
         cuda_call(cuda.cudaMemcpyAsync, dst.ctypes.data, self._device["output0"],
@@ -2026,7 +2045,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.source is None:
             ds_info = ensure_coco128_dataset(logger=logger)
             samples_path = Path(ds_info["samples_dir"])
-            source_path = samples_path if any(samples_path.iterdir()) else Path(ds_info["images_dir"])
+            has_sample_imgs = samples_path.is_dir() and any(
+                p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS for p in samples_path.iterdir()
+            )
+            source_path = samples_path if has_sample_imgs else Path(ds_info["images_dir"])
         else:
             source_path = args.source
 
@@ -2036,9 +2058,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.backend == "tensorrt":
             backend = TensorRTBackend(device=args.device, input_size=(args.imgsz, args.imgsz))
         elif args.backend == "pytorch":
-            pt_weights = args.weights or (utils.get_repo_root() / "models" / "yolov8n.pt")
-            if not pt_weights.is_file():
-                ensure_yolov8n_weights(pt_weights.parent, logger=logger)
+            if args.weights is not None:
+                pt_weights = args.weights.expanduser().resolve()
+                if not pt_weights.is_file():
+                    raise FileNotFoundError(
+                        f"PyTorch weights file `{pt_weights}` not found. "
+                        "Why: The specified `--weights` path does not exist. "
+                        "Next: Verify `--weights` or omit it to use `models/yolov8n.pt`."
+                    )
+            else:
+                pt_weights = utils.get_repo_root() / "models" / "yolov8n.pt"
+                if not pt_weights.is_file():
+                    ensure_yolov8n_weights(pt_weights.parent, logger=logger)
             backend = PyTorchBackend(
                 weights_path=pt_weights,
                 device=args.device,
@@ -2046,11 +2077,37 @@ def main(argv: list[str] | None = None) -> int:
                 precision="fp32",
             )
         else:
-            onnx_weights = args.weights or (utils.get_repo_root() / "models" / "yolov8n.onnx")
-            if not onnx_weights.is_file():
-                from src import export_onnx
-
-                export_onnx.export_yolov8n_to_onnx(onnx_output_path=onnx_weights, imgsz=args.imgsz, logger=logger)
+            if args.weights is not None:
+                onnx_weights = args.weights.expanduser().resolve()
+                if not onnx_weights.is_file():
+                    raise FileNotFoundError(
+                        f"ONNX model file `{onnx_weights}` was not found. "
+                        "Why: The specified `--weights` path does not exist. "
+                        "Next: Verify `--weights` or omit it to use `models/yolov8n.onnx`."
+                    )
+            else:
+                onnx_weights = utils.get_repo_root() / "models" / "yolov8n.onnx"
+                if not onnx_weights.is_file():
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "src.export_onnx",
+                            "--output",
+                            str(onnx_weights),
+                            "--imgsz",
+                            str(args.imgsz),
+                            "--device",
+                            args.device,
+                        ],
+                        cwd=str(utils.get_repo_root()),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        details = (proc.stderr or proc.stdout).strip()
+                        raise RuntimeError(f"Isolated ONNX export failed: {details}")
             backend = OnnxRuntimeBackend(
                 onnx_path=onnx_weights,
                 device=args.device,
@@ -2094,6 +2151,9 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             backend.close()
         return 0
+    except (ValueError, FileNotFoundError) as exc:
+        logger.error("%s", exc)
+        return 2
     except Exception as exc:
         logger.error("%s", exc)
         return 1

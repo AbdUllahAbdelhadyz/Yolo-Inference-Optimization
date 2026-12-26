@@ -321,13 +321,14 @@ def export_yolov8n_to_onnx(
                 expected_opset=opset,
             )
             onnx_sha = utils.compute_sha256(resolved_onnx)
-            source_matches = True
+            source_matches = False
+            prev_meta: dict[str, Any] = {}
             prev_elapsed_ms: float | None = None
             if metadata_path.is_file():
                 prev_meta = json.loads(metadata_path.read_text(encoding="utf-8"))
                 rec_pt_sha = prev_meta.get("source_checkpoint_sha256")
-                if rec_pt_sha and rec_pt_sha != source_sha_before:
-                    source_matches = False
+                rec_onnx_sha = prev_meta.get("onnx_sha256")
+                source_matches = (rec_pt_sha == source_sha_before and rec_onnx_sha == onnx_sha)
                 prev_elapsed_ms = prev_meta.get("export_elapsed_ms")
 
             if source_matches:
@@ -362,9 +363,14 @@ def export_yolov8n_to_onnx(
                     },
                     "structural_validation": structural,
                 }
-                metadata_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+                if record != prev_meta:
+                    metadata_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
                 return record
-            log.info("Existing ONNX artifact source SHA-256 differs from `%s`; re-exporting...", resolved_pt.name)
+            log.info(
+                "Existing ONNX artifact `%s` lacks matching provenance metadata for `%s`; re-exporting...",
+                resolved_onnx.name,
+                resolved_pt.name,
+            )
         except Exception as exc:
             log.warning("Existing ONNX file `%s` failed validation (%s); re-exporting clean artifact...", resolved_onnx, exc)
 
@@ -381,7 +387,12 @@ def export_yolov8n_to_onnx(
                 "Why: CUDA runtime or NVIDIA driver is unavailable. "
                 "Next: Verify `nvidia-smi` or pass `--device cpu` explicitly if CPU export is intended."
             )
-        export_device: str | int = int(device.split(":", 1)[1]) if ":" in device else 0
+        device_idx = int(device.split(":", 1)[1]) if ":" in device else 0
+        if device_idx < 0 or device_idx >= torch.cuda.device_count():
+            raise ValueError(
+                f"Requested CUDA device index {device_idx}, but only {torch.cuda.device_count()} GPU(s) detected."
+            )
+        export_device: str | int = device_idx
     elif device.strip().lower() == "cpu":
         export_device = "cpu"
     else:
@@ -439,7 +450,12 @@ def export_yolov8n_to_onnx(
         )
 
         resolved_onnx.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(staged_onnx), str(resolved_onnx))
+        part_onnx = resolved_onnx.with_name(f"{resolved_onnx.name}.{os.getpid()}.part")
+        try:
+            shutil.copy2(staged_onnx, part_onnx)
+            os.replace(part_onnx, resolved_onnx)
+        finally:
+            part_onnx.unlink(missing_ok=True)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 

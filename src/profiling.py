@@ -14,13 +14,18 @@ from src import build_tensorrt as builder, inference, utils
 
 def _trtexec(*options: str) -> None:
     utils.register_process_dll_directories()
-    tools = [lib.parent / "bin" / "trtexec.exe" for lib in utils.find_tensorrt_dll_directories()]
+    tools = [
+        candidate
+        for lib in utils.find_tensorrt_dll_directories()
+        for candidate in (lib.parent / "bin" / "trtexec.exe", lib / "trtexec.exe")
+    ]
     exe = next((p for p in tools if p.is_file()), None)
     if not exe:
         raise FileNotFoundError("Missing trtexec.exe. Restore the local TensorRT 8.6.1 ZIP installation.")
     result = subprocess.run([str(exe), *options], capture_output=True, text=True, timeout=1200)
     if result.returncode:
-        raise RuntimeError(f"trtexec failed. Check free VRAM and CUDA DLLs. {result.stderr[-1500:]}")
+        diag = (result.stderr or result.stdout)[-1500:]
+        raise RuntimeError(f"trtexec failed. Check free VRAM and CUDA DLLs. {diag}")
 
 
 def diagnostic_layers(configuration: dict) -> list[dict]:
@@ -77,6 +82,7 @@ def profile_engine(output: Path) -> dict:
 
     options = ["--noDataTransfers", "--separateProfileRun", "--warmUp=500",
                "--duration=0", "--iterations=100"]
+    output.parent.mkdir(parents=True, exist_ok=True)
     path = output.with_suffix(".layers.tmp")
     try:
         _trtexec(f"--loadEngine={builder.ENGINE}", *options, f"--exportProfile={path}")

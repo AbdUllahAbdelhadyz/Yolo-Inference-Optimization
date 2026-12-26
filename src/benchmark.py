@@ -301,6 +301,11 @@ def _execute_backend_worker(
                             if int(err) == 0:
                                 cuda_driver_free_mb = round(fb / (1024 * 1024), 1)
                                 cuda_driver_total_mb = round(tb / (1024 * 1024), 1)
+                        elif isinstance(backend, inference.TensorRTBackend) and backend._cuda is not None:
+                            err, fb, tb = backend._cuda.cudaMemGetInfo()
+                            if int(err) == 0:
+                                cuda_driver_free_mb = round(fb / (1024 * 1024), 1)
+                                cuda_driver_total_mb = round(tb / (1024 * 1024), 1)
 
                 del orig_bgr, inp_tensor
 
@@ -1289,6 +1294,7 @@ def run_onnx_stage(
     measured_iterations: int = 100,
     repeats: int = 2,
     sample_count: int = 8,
+    force_export: bool = False,
     results_root: Path | None = None,
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
@@ -1305,6 +1311,21 @@ def run_onnx_stage(
         raise ValueError("`--warmup >= 0`, `--iterations >= 1`, and `--repeats >= 1` are required.")
     if not (0.0 < conf_threshold <= 1.0) or not (0.0 <= iou_threshold <= 1.0):
         raise ValueError("`--conf` must be in (0, 1] and `--iou` must be in [0, 1].")
+    if max_detections < 1 or sample_count < 0:
+        raise ValueError("`--max-det >= 1` and `--sample-count >= 0` are required.")
+
+    if pt_weights_path is not None and not pt_weights_path.expanduser().resolve().is_file():
+        raise FileNotFoundError(
+            f"Source PyTorch checkpoint `{pt_weights_path.expanduser().resolve()}` was not found. "
+            "Why: Pretrained weights do not exist at the specified `--weights` path. "
+            "Next: Verify `--weights` or omit it to use `models/yolov8n.pt`."
+        )
+
+    prevalidated_source: Path | None = None
+    prevalidated_images: list[Path] | None = None
+    if source is not None:
+        prevalidated_source = source.expanduser().resolve()
+        prevalidated_images = inference.collect_image_paths(prevalidated_source)
 
     run_dir = create_unique_run_dir(results_root)
     file_handler = utils.add_file_log_handler(log, run_dir / "run.log")
@@ -1321,15 +1342,19 @@ def run_onnx_stage(
             batch_size=batch_size,
             opset=export_onnx.DEFAULT_ONNX_OPSET,
             device=device,
-            force=False,
+            force=force_export,
             logger=log,
         )
         resolved_pt = Path(export_meta["source_checkpoint_path"])
         resolved_onnx = Path(export_meta["onnx_path"])
 
         dataset_meta = inference.ensure_coco128_dataset(logger=log)
-        resolved_source = source.expanduser().resolve() if source is not None else Path(dataset_meta["images_dir"])
-        bench_images = inference.collect_image_paths(resolved_source)
+        if prevalidated_source is not None and prevalidated_images is not None:
+            resolved_source = prevalidated_source
+            bench_images = prevalidated_images
+        else:
+            resolved_source = Path(dataset_meta["images_dir"])
+            bench_images = inference.collect_image_paths(resolved_source)
         log.info("Validated benchmark image source: %d image(s) from `%s`.", len(bench_images), resolved_source)
 
         # Build numerical validation image list (samples + all COCO128 images = 130 images when default source)
@@ -1566,20 +1591,56 @@ def run_pytorch_baseline_stage(
         raise ValueError("`--stage baseline` requires `--batch-size 1` and `--precision fp32`.")
     if imgsz <= 0 or imgsz % 32 != 0:
         raise ValueError(f"`--imgsz` must be a positive multiple of 32, got {imgsz}.")
+    if warmup_iterations < 0 or measured_iterations < 1:
+        raise ValueError("`--warmup >= 0` and `--iterations >= 1` are required.")
+    if not (0.0 < conf_threshold <= 1.0) or not (0.0 <= iou_threshold <= 1.0):
+        raise ValueError("`--conf` must be in (0, 1] and `--iou` must be in [0, 1].")
+    if max_detections < 1 or sample_count < 0:
+        raise ValueError("`--max-det >= 1` and `--sample-count >= 0` are required.")
+
+    prevalidated_weights: Path | None = None
+    if weights_path is not None:
+        prevalidated_weights = weights_path.expanduser().resolve()
+        if not prevalidated_weights.is_file():
+            raise FileNotFoundError(
+                f"PyTorch weights file `{prevalidated_weights}` not found. "
+                "Why: Checkpoint does not exist at the specified `--weights` path. "
+                "Next: Verify `--weights` or omit it to use `models/yolov8n.pt`."
+            )
+
+    prevalidated_source: Path | None = None
+    prevalidated_images: list[Path] | None = None
+    if source is not None:
+        prevalidated_source = source.expanduser().resolve()
+        prevalidated_images = inference.collect_image_paths(prevalidated_source)
 
     run_dir = create_unique_run_dir(results_root)
     file_handler = utils.add_file_log_handler(log, run_dir / "run.log")
 
     try:
         log.info("=== PyTorch FP32 Baseline Stage (`%s`) ===", run_dir.name)
-        model_meta = inference.ensure_yolov8n_weights(
-            weights_path.parent if weights_path else None,
-            logger=log,
-        )
-        resolved_weights = weights_path.expanduser().resolve() if weights_path else Path(model_meta["weights_path"])
+        if prevalidated_weights is not None:
+            resolved_weights = prevalidated_weights
+            w_bytes = resolved_weights.stat().st_size
+            model_meta: dict[str, Any] = {
+                "model_name": resolved_weights.stem,
+                "task": "detect",
+                "weights_path": str(resolved_weights),
+                "file_size_bytes": w_bytes,
+                "file_size_mb": round(w_bytes / (1024 * 1024), 3),
+                "sha256": utils.compute_sha256(resolved_weights),
+                "reused_existing": True,
+            }
+        else:
+            model_meta = inference.ensure_yolov8n_weights(logger=log)
+            resolved_weights = Path(model_meta["weights_path"])
         dataset_meta = inference.ensure_coco128_dataset(logger=log)
-        resolved_source = source.expanduser().resolve() if source is not None else Path(dataset_meta["images_dir"])
-        image_paths = inference.collect_image_paths(resolved_source)
+        if prevalidated_source is not None and prevalidated_images is not None:
+            resolved_source = prevalidated_source
+            image_paths = prevalidated_images
+        else:
+            resolved_source = Path(dataset_meta["images_dir"])
+            image_paths = inference.collect_image_paths(resolved_source)
 
         w_res = _spawn_benchmark_subprocess(
             {
@@ -1664,13 +1725,13 @@ def prepare_models(rebuild: bool, logger: logging.Logger) -> dict:
         raise ValueError("Unexpected checkpoint hash. Restore official yolov8n.pt before continuing.")
     if not builder.ONNX.is_file():
         logger.info("Exporting the missing static ONNX model")
-        subprocess.run([sys.executable, "-m", "src.export_onnx"], check=True)
+        subprocess.run([sys.executable, "-m", "src.export_onnx"], cwd=str(utils.get_repo_root()), check=True)
 
     logger.info("Checking the local TensorRT engine. A new build may take several minutes.")
     cmd = [sys.executable, "-m", "src.build_tensorrt"]
     if rebuild:
         cmd.append("--rebuild-engine")
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=str(utils.get_repo_root()), capture_output=True, text=True)
     diagnostics = (proc.stdout + proc.stderr).strip()
     if proc.returncode:
         raise RuntimeError(f"TensorRT builder failed. {diagnostics}")
@@ -1981,6 +2042,7 @@ def main(argv: list[str] | None = None) -> int:
             measured_iterations=args.iterations,
             repeats=2 if args.repeats is None else args.repeats,
             sample_count=args.sample_count,
+            force_export=args.force_export,
             results_root=args.results_dir,
             logger=logger,
         )

@@ -123,7 +123,7 @@ if errorlevel 1 (
 echo [INFO] Checking NVIDIA TensorRT 8.6.1 Windows x64 runtime and wheel...
 "%VENV_PYTHON%" -m src.utils --setup-tensorrt-zip
 set "TRT_SETUP_RC=%ERRORLEVEL%"
-if "%TRT_SETUP_RC%"=="1" (
+if not "%TRT_SETUP_RC%"=="0" if not "%TRT_SETUP_RC%"=="2" (
     echo [ERROR] TensorRT 8.6.1 local archive extraction or wheel installation failed.
     echo         Next: Verify the TensorRT 8.6.1 Windows x64 CUDA 11.8 ZIP archive is intact
     echo               and contains `python\tensorrt-8.6.1-cp310-none-win_amd64.whl`.
@@ -152,7 +152,7 @@ if "%VALIDATE_RC%"=="2" (
     echo   - ONNX Runtime GPU 1.16.3  : PASS ^(CUDAExecutionProvider^)
     echo   - TensorRT 8.6.1           : NOT TESTED ^(Manual NVIDIA ZIP archive required^)
     echo.
-    echo   To enable TensorRT 8.6.1 ^(Phase 4^):
+    echo   To enable TensorRT 8.6.1:
     echo     1. Download `TensorRT-8.6.1.6.Windows10.x86_64.cuda-11.8.zip` from:
     echo        https://developer.nvidia.com/nvidia-tensorrt-8x-download
     echo     2. Place the ZIP in "%REPO_ROOT%\TensorRT-8.6.1.6.Windows10.x86_64.cuda-11.8.zip"

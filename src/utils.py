@@ -986,6 +986,8 @@ def _validate_tensorrt_worker() -> BackendValidationResult:
                 action="Inspect TensorRT builder logs and verify Compute Capability 6.1 support.",
             )
 
+        has_fast_fp16 = bool(builder.platform_has_fast_fp16)
+        has_fast_int8 = bool(builder.platform_has_fast_int8)
         serialized_bytes = bytes(serialized_engine)
         del serialized_engine, config, network, builder
 
@@ -1083,8 +1085,8 @@ def _validate_tensorrt_worker() -> BackendValidationResult:
                 "serialized_engine_bytes": len(serialized_bytes),
                 "loaded_trt_dlls": loaded_trt_dlls,
                 "torch_imported_in_process": "torch" in sys.modules,
-                "platform_has_fast_fp16": bool(trt.Builder(trt_logger).platform_has_fast_fp16),
-                "platform_has_fast_int8": bool(trt.Builder(trt_logger).platform_has_fast_int8),
+                "platform_has_fast_fp16": has_fast_fp16,
+                "platform_has_fast_int8": has_fast_int8,
                 "max_abs_diff": max_abs_diff,
             },
         )
